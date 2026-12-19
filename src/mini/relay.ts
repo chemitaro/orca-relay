@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { z } from "zod";
-import { type DeliveryPath, paths } from "./delivery.ts";
+import { type DeliveryPath, deliveryErrorText, paths } from "./delivery.ts";
 import { envelope } from "./envelope.ts";
 export function equal(a: string, b: string) {
   const x = Buffer.from(a),
@@ -29,7 +29,13 @@ export type Entry =
       original?: string;
       reply_to?: string;
     }
-  | { id: string; status: "delivered" | "failed" | "undelivered"; to?: string; path?: DeliveryPath }
+  | {
+      id: string;
+      status: "delivered" | "failed" | "undelivered";
+      to?: string;
+      path?: DeliveryPath;
+      error?: string;
+    }
   | { failed: string };
 export const receiver = z.union([
   z.string().regex(/^bot:[^\s\p{Cc}](?:[^\p{Cc}\p{Zl}\p{Zp}]*[^\s\p{Cc}])?$/u),
@@ -145,8 +151,8 @@ export function mini(
         for (const path of paths(to)) {
           try {
             await deliver(to, `Dot｜${label} ${original ?? id}`, lines.join("\n"), path);
-          } catch {
-            log({ id, status: "failed", to, path });
+          } catch (error) {
+            log({ id, status: "failed", to, path, error: deliveryErrorText(error) });
             continue;
           }
           log({ id, status: "delivered", to, path });
