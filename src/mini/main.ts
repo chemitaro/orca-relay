@@ -1,11 +1,11 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { text } from "node:stream/consumers";
-import { promisify } from "node:util";
-import { authorized, mini } from "./relay.ts";
+import { delivery } from "./delivery.ts";
+import { authorized, mini, receiver } from "./relay.ts";
 import { network } from "./webhook.ts";
 
 process.umask(0o077);
@@ -17,11 +17,11 @@ const config = JSON.parse(read("trial.json"));
 const host = [127, 0, 0, 1].join(".");
 const bot = read("bot").trim();
 if (!bot) throw Error("missing key");
-if (op === "send" || op === "receive") {
+if (op === "send") {
   const response = await fetch(`http://${host}:${config.botPort}/${op}`, {
     method: "POST",
     headers: { authorization: `Bearer ${bot}` },
-    body: op === "send" ? await text(process.stdin) : "",
+    body: await text(process.stdin),
     redirect: "error",
   });
   if (!response.ok) throw Error("rejected");
@@ -31,17 +31,10 @@ if (op === "send" || op === "receive") {
   if (!forwarder) throw Error("missing key");
   const log = file("mini.jsonl"),
     sub = "mini-subscription.json";
-  const { automation } = JSON.parse(read("attach.json"));
+  const attach = existsSync(file("attach.json")) ? JSON.parse(read("attach.json")) : {};
   const relay = mini(
     config.context,
-    async () => {
-      const { stdout } = await promisify(execFile)(
-        config.executable,
-        ["automations", "run", automation, "--json"],
-        { env: {}, timeout: 10000, maxBuffer: 65536 },
-      );
-      if (JSON.parse(stdout).ok !== true) throw Error();
-    },
+    delivery(config.executable),
     (entry) => appendFileSync(log, `${JSON.stringify(entry)}\n`),
     network,
     existsSync(file(sub)) ? (JSON.parse(read(sub)) ?? undefined) : undefined,
@@ -49,6 +42,7 @@ if (op === "send" || op === "receive") {
       writeFileSync(file(`${sub}.tmp`), JSON.stringify(s ?? null));
       renameSync(file(`${sub}.tmp`), file(sub));
     },
+    receiver.optional().parse(attach.default_reply_to),
   );
   if (existsSync(log))
     for (const line of read("mini.jsonl").split("\n")) if (line) relay.record(JSON.parse(line));
@@ -58,10 +52,6 @@ if (op === "send" || op === "receive") {
       try {
         if (req.method !== "POST" || !authorized(local, req.headers, local ? bot : forwarder)) {
           res.writeHead(401).end();
-          return;
-        }
-        if (local && req.url === "/receive") {
-          res.end(relay.receive());
           return;
         }
         let body = "";
@@ -110,4 +100,4 @@ if (op === "send" || op === "receive") {
       child.kill();
       process.exit(0);
     });
-} else throw Error("expected directory and serve, send or receive");
+} else throw Error("expected directory and serve or send");

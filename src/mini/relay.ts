@@ -20,33 +20,47 @@ export function authorized(local: boolean, h: IncomingHttpHeaders, key: string) 
 }
 type Subscription = { id: string; url: string; secret: string };
 export type Entry =
-  | { key: string; id: string; lines: string[]; local: boolean }
-  | { received: string[] }
+  | {
+      key: string;
+      id: string;
+      lines: string[];
+      local: boolean;
+      original?: string;
+      reply_to?: string;
+    }
+  | { id: string; status: "delivered" | "failed" | "undelivered"; to?: string }
   | { failed: string };
+export const receiver = z.union([
+  z.string().regex(/^term_[a-zA-Z0-9_-]+$/),
+  z.string().regex(/^orca_session_id:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/),
+]);
 const outgoing = post
   .pick({ client_msg_id: true, text: true, reply_ref: true })
-  .extend({ kind: z.enum(["request", "answer", "message"]) });
+  .extend({ reply_to: receiver.optional(), kind: z.enum(["request", "answer", "message"]) });
 const content = (lines: string[]) => ({ content: lines.map((text) => ({ type: "text", text })) });
 export function mini(
   context: string,
-  wake: () => Promise<void>,
+  deliver: (to: string, subject: string, text: string) => Promise<void>,
   append: (entry: Entry) => void,
   net: Network,
   initial?: Subscription,
   save: (s?: Subscription) => void = () => {},
+  fallback?: string,
 ) {
   let active = initial;
   const messages = new Map<string, string[]>(),
-    pending = new Set<string>(),
+    roots = new Map<string, string>(),
+    receivers = new Map<string, string>(),
     seen = new Map<string, string>();
   function record(entry: Entry) {
-    if ("failed" in entry) pending.delete(entry.failed);
-    else if ("received" in entry) {
-      for (const id of entry.received) pending.delete(id);
-    } else if ("key" in entry) {
+    if ("key" in entry) {
+      if (entry.original) {
+        roots.set(entry.id, entry.original);
+        if (entry.local && entry.original === entry.id && entry.reply_to)
+          receivers.set(entry.id, entry.reply_to);
+      }
       seen.set(entry.key, entry.id);
       messages.set(entry.id, entry.lines);
-      if (!entry.local) pending.add(entry.id);
     }
   }
   function log(entry: Entry) {
@@ -106,16 +120,40 @@ export function mini(
     if (prior) return { message_id: prior, duplicate: true };
     if (local && !active) throw Error();
     const id = token();
-    const { lines } = envelope(
+    const original = local && p.kind === "request" ? id : roots.get(p.text.split(/\r?\n/, 1)[0]);
+    const { lines, label } = envelope(
       !local,
       id,
       p,
       "estimate_at" in p && typeof p.estimate_at === "string" ? p.estimate_at : undefined,
+      original,
     );
-    log({ key, id, lines, local });
+    log({
+      key,
+      id,
+      lines,
+      local,
+      original,
+      reply_to: "reply_to" in p && p.kind === "request" ? p.reply_to : undefined,
+    });
+    if (!local) {
+      const primary = original && receivers.get(original);
+      for (const to of new Set([primary, fallback])) {
+        if (!to) continue;
+        try {
+          await deliver(to, `Dot: ${label} ${original ?? id}`, lines.join("\n"));
+        } catch {
+          log({ id, status: "failed", to });
+          continue;
+        }
+        log({ id, status: "delivered", to });
+        return { message_id: id };
+      }
+      log({ id, status: "undelivered" });
+      return { message_id: id };
+    }
     try {
-      if (local && active) await notify(active, undefined, id);
-      else await wake();
+      if (active) await notify(active, undefined, id);
     } catch {
       log({ failed: id });
       throw Error();
@@ -176,7 +214,7 @@ export function mini(
         if (t.name === "get_message") {
           const id = tools.get_message.parse(t.arguments).message_id;
           const lines = messages.get(id);
-          if (lines?.[0].startsWith("Orca "))
+          if (lines?.[0].startsWith("Orca｜") || lines?.[0].startsWith("Orca "))
             return { ...content(lines), structuredContent: { message_id: id } };
         }
       }
@@ -187,11 +225,5 @@ export function mini(
     call,
     send,
     record,
-    receive() {
-      const received = [...pending];
-      const text = received.map((id) => messages.get(id)?.join("\n")).join("\n");
-      if (received.length) log({ received });
-      return text;
-    },
   };
 }
