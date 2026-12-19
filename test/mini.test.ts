@@ -48,6 +48,7 @@ test("mini Orca → Dot", async () => {
     name: "get_message",
     arguments: { message_id: ids[0] },
   });
+  assert.partialDeepStrictEqual(result, { structuredContent: { message_id: ids[0] } });
   assert.match(JSON.stringify(result), /v2.*BEGIN .*依頼.*END /s);
 });
 const post = {
@@ -73,6 +74,13 @@ test("mini renew", async () => {
   for (let i = 0; i < 4; i++) await relay.call("events/subscribe", sub);
   await relay.send(input);
   assert.equal(ids.length, 1);
+});
+test("mini 同じ URL でも別の URL でも再購読できる", async () => {
+  const { relay, sub } = setup();
+  const other = { ...sub.delivery, url: new URL("other", sub.delivery.url).href };
+  for (const delivery of [sub.delivery, sub.delivery, other, other, sub.delivery]) {
+    await relay.call("events/subscribe", { ...sub, delivery });
+  }
 });
 test("mini key", () => {
   const key = randomBytes(32).toString("base64");

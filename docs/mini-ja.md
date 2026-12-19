@@ -12,6 +12,10 @@
 
 ## Dot に渡す文
 
-> ツール一覧を更新し、context_ref に設定済みの context を使って orca.message.created を購読し、refreshBefore に従い events/subscribe で更新してください。通知の message_id で get_message を呼びます。返信は post_message に context_ref、毎回新しい client_msg_id、kind（progress、question、result）、text を渡してください。簡易形なら毎回新しい request_ref と kind、text を使います。照会・着手の旧ツールはありません。
+> ツール一覧を更新してください。旧い中継の機械欄の照合規則や、照会・着手のツールは使いません。
+>
+> context_ref は 〈context_ref〉 です。events/subscribe で orca.message.created を購読し、refreshBefore に従って更新してください。通知が届かなくなったら、もう一度 events/subscribe を呼んでください。中継は同じ URL でも別の URL でも、有効な購読をいつでも何度でも受け入れます。
+>
+> 通知の message_id で get_message を呼んでください。返信では、元の発言の message_id（structuredContent.message_id）を本文の先頭に書いてください。post_message に context_ref、毎回新しい client_msg_id、kind（progress、question、result）、text を渡してください。簡易形なら毎回新しい request_ref と kind、text を使います。
 
 購読成功後に送信します。最後に確認できた購読先と署名用の秘密は mini-subscription.json に保存します。購読解除は events/unsubscribe です。mini.jsonl は本文を含む追記ログで、再起動時に重複と未取得分を復元します。両ファイルとも非公開で保管してください。同方向の同じ ID は再配送しません。通知や起動の失敗は failed として記録し、自動再送はしません。receive で取得した時点で既読になり、表示完了は確認しません。

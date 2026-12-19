@@ -176,7 +176,8 @@ export function mini(
         if (t.name === "get_message") {
           const id = tools.get_message.parse(t.arguments).message_id;
           const lines = messages.get(id);
-          if (lines?.[0].startsWith("Orca ")) return content(lines);
+          if (lines?.[0].startsWith("Orca "))
+            return { ...content(lines), structuredContent: { message_id: id } };
         }
       }
     }
