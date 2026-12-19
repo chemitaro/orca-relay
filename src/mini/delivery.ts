@@ -1,31 +1,25 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-export type DeliveryPath = "orchestration" | "agent";
-export function paths(to: string): DeliveryPath[] {
-  return to.startsWith("orca_session_id:") ? ["orchestration", "agent"] : ["orchestration"];
-}
-export function command(to: string, subject: string, text: string, path: DeliveryPath) {
-  return path === "orchestration"
-    ? {
-        args: [
-          "orchestration",
-          "send",
-          "--from",
-          "orca-relay",
-          "--to",
-          to,
-          "--subject",
-          subject,
-          "--type",
-          to.startsWith("term_") ? "question" : "handoff",
-          "--body-file",
-          "-",
-          "--json",
-        ],
-        stdin: text,
-      }
-    : { args: ["agent", "send", to, text, "--json"], stdin: undefined };
+export function command(to: string, subject: string, text: string, notice = false) {
+  return {
+    args: [
+      "orchestration",
+      "send",
+      "--from",
+      "orca-relay",
+      "--to",
+      to,
+      "--subject",
+      subject,
+      "--type",
+      !notice && to.startsWith("term_") ? "question" : "handoff",
+      "--body-file",
+      "-",
+      "--json",
+    ],
+    stdin: text,
+  };
 }
 
 // execFile errors can include the command, message body and raw diagnostics.
@@ -55,8 +49,8 @@ function failure(stdout: string, stderr: string, code?: string | number, timedOu
 }
 
 export function delivery(executable: string) {
-  return async (to: string, subject: string, text: string, path: DeliveryPath) => {
-    const { args, stdin } = command(to, subject, text, path);
+  return async (to: string, subject: string, text: string, notice = false) => {
+    const { args, stdin } = command(to, subject, text, notice);
     const run = promisify(execFile)(executable, args, {
       env: {},
       timeout: 10000,

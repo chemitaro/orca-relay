@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { z } from "zod";
-import { type DeliveryPath, deliveryErrorText, paths } from "./delivery.ts";
+import { deliveryErrorText } from "./delivery.ts";
 import { envelope } from "./envelope.ts";
 export function equal(a: string, b: string) {
   const x = Buffer.from(a),
@@ -27,13 +27,14 @@ export type Entry =
       lines: string[];
       local: boolean;
       original?: string;
+      reference?: string;
       reply_to?: string;
     }
   | {
       id: string;
-      status: "delivered" | "failed" | "undelivered";
+      status: "delivered" | "failed" | "undelivered" | "notice_failed" | "notice_delivered";
       to?: string;
-      path?: DeliveryPath;
+      path?: "orchestration";
       error?: string;
     }
   | { failed: string };
@@ -48,7 +49,7 @@ const outgoing = post
 const content = (lines: string[]) => ({ content: lines.map((text) => ({ type: "text", text })) });
 export function mini(
   context: string,
-  deliver: (to: string, subject: string, text: string, path: DeliveryPath) => Promise<void>,
+  deliver: (to: string, subject: string, text: string, notice?: boolean) => Promise<void>,
   append: (entry: Entry) => void,
   net: Network,
   initial?: Subscription,
@@ -68,7 +69,11 @@ export function mini(
           receivers.set(entry.id, entry.reply_to);
       }
       seen.set(entry.key, entry.id);
-      messages.set(entry.id, entry.lines);
+      // Keep the routing line in the log for dot-send answer, but omit it from the v3 body.
+      const lines = entry.lines.slice();
+      if (entry.local && entry.reference)
+        lines[3] = lines[3].slice(entry.reference.length).replace(/^\r?\n/, "");
+      messages.set(entry.id, lines);
     }
   }
   function log(entry: Entry) {
@@ -120,6 +125,21 @@ export function mini(
     )
       throw Error();
   }
+  async function mail(id: string, to: string, subject: string, text: string, notice = false) {
+    const target = { id, to, path: "orchestration" as const };
+    try {
+      await deliver(to, subject, text, notice);
+    } catch (error) {
+      log({
+        ...target,
+        status: notice ? "notice_failed" : "failed",
+        error: deliveryErrorText(error),
+      });
+      return false;
+    }
+    log({ ...target, status: notice ? "notice_delivered" : "delivered" });
+    return true;
+  }
   async function send(raw: unknown, local = true) {
     const p = local ? outgoing.parse(raw) : dailySchemas.post_message.parse(raw);
     if ("context_ref" in p && p.context_ref !== context) throw Error();
@@ -128,38 +148,47 @@ export function mini(
     if (prior) return { message_id: prior, duplicate: true };
     if (local && !active) throw Error();
     const id = token();
-    const original = local && p.kind === "request" ? id : roots.get(p.text.split(/\r?\n/, 1)[0]);
+    const first = p.text.split(/\r?\n/, 1)[0];
+    const original = local && p.kind === "request" ? id : roots.get(first);
+    const reference = local && p.kind !== "request" ? first : undefined;
+    if (reference !== undefined && (!original || !p.text.slice(first.length).trim())) throw Error();
+    if (local && p.kind === "answer" && !messages.get(first)?.[1]?.startsWith("Dot｜質問｜"))
+      throw Error();
     const { lines, label } = envelope(
       !local,
       id,
       p,
       "estimate_at" in p && typeof p.estimate_at === "string" ? p.estimate_at : undefined,
       original,
+      p.kind === "answer" ? reference : undefined,
     );
     log({
       key,
       id,
       lines,
+      reference,
       local,
       original,
       reply_to: "reply_to" in p && p.kind === "request" ? p.reply_to : undefined,
     });
     if (!local) {
-      const primary = original && receivers.get(original);
-      for (const to of new Set([primary, fallback])) {
-        if (!to) continue;
-        for (const path of paths(to)) {
-          try {
-            await deliver(to, `Dot｜${label} ${original ?? id}`, lines.join("\n"), path);
-          } catch (error) {
-            log({ id, status: "failed", to, path, error: deliveryErrorText(error) });
-            continue;
-          }
-          log({ id, status: "delivered", to, path });
-          return { message_id: id };
-        }
+      const to = (original && receivers.get(original)) || fallback;
+      if (!to) log({ id, status: "undelivered" });
+      else if (
+        !(await mail(id, to, `Dot｜${label} ${original ?? id}`, lines.join("\n"))) &&
+        fallback
+      ) {
+        const hint = original
+          ? `依頼元は dot-send answer ${original} で確認できます。`
+          : "元依頼は不明です。";
+        await mail(
+          id,
+          fallback,
+          "Dot｜配送失敗",
+          `宛先 ${to} への配送に失敗しました。発言 ${id}。${hint}`,
+          true,
+        );
       }
-      log({ id, status: "undelivered" });
       return { message_id: id };
     }
     try {
