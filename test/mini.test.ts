@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
-import { authorized, mini } from "../src/mini/relay.ts";
+import { command } from "../src/mini/delivery.ts";
+import { authorized, type Entry, mini } from "../src/mini/relay.ts";
 import { name, sign } from "../src/mini/webhook.ts";
 
-function setup() {
+function setup(fallback?: string) {
   const secret = `whsec_${randomBytes(32).toString("base64")}`;
   const sub = {
     name,
@@ -16,13 +17,15 @@ function setup() {
     },
   };
   const ids: string[] = [];
-  let runs = 0;
+  const log: Entry[] = [];
+  const calls: string[][] = [];
   const relay = mini(
     "demo",
-    async () => {
-      runs++;
+    async (to, subject, text) => {
+      calls.push([to, subject, text]);
+      if (to === "term_gone") throw Error();
     },
-    () => {},
+    (entry) => log.push(entry),
     {
       resolve: async () => [[11, ...randomBytes(3)].join(".")],
       send: async (_, ip, { headers, body }, before) => {
@@ -36,8 +39,11 @@ function setup() {
         return { status: 200, body: Buffer.from(JSON.stringify({ challenge: data.challenge })) };
       },
     },
+    undefined,
+    undefined,
+    fallback,
   );
-  return { relay, ids, sub, runs: () => runs };
+  return { relay, ids, sub, calls, log };
 }
 const input = { client_msg_id: "a", kind: "request", text: "依頼" };
 test("mini Orca → Dot", async () => {
@@ -49,23 +55,66 @@ test("mini Orca → Dot", async () => {
     arguments: { message_id: ids[0] },
   });
   assert.partialDeepStrictEqual(result, { structuredContent: { message_id: ids[0] } });
-  assert.match(JSON.stringify(result), /v2.*BEGIN .*依頼.*END /s);
+  assert.match(JSON.stringify(result), /Orca｜依頼.*v2.*BEGIN .*依頼.*END /s);
 });
 const post = {
   name: "post_message",
   arguments: { request_ref: "one", kind: "result", text: "結果" },
 };
-test("mini Dot → Orca", async () => {
-  const { relay, runs } = setup();
-  await relay.call("tools/call", post);
-  assert.equal(runs(), 1);
-  assert.match(relay.receive(), /Dot｜最終.*v2.*BEGIN .*結果.*END /s);
-  assert.equal(relay.receive(), "");
-});
-test("mini duplicate", async () => {
-  const { relay, runs } = setup();
+test("unknown first line uses default once", async () => {
+  const { relay, calls } = setup("term_default");
   await Promise.all([relay.call("tools/call", post), relay.call("tools/call", post)]);
-  assert.equal(runs(), 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "term_default");
+  assert.match(calls[0][2], /Dot｜最終.*v2.*BEGIN .*結果.*END /s);
+});
+test("no receiver", async () => {
+  const { relay, log } = setup();
+  await relay.call("tools/call", post);
+  assert.partialDeepStrictEqual(log.at(-1), { status: "undelivered" });
+});
+test("route question, answer and supplement across restart", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, reply_to: "term_owner" })).message_id;
+  const q = (await relay.send({ request_ref: "q", kind: "question", text: `${r}\n?` }, false))
+    .message_id;
+  for (const [kind, parent] of [
+    ["answer", q],
+    ["message", r],
+  ]) {
+    const id = (
+      await relay.send({
+        kind,
+        client_msg_id: kind,
+        text: `${parent}\n続き`,
+        reply_to: "term_other",
+      })
+    ).message_id;
+    const restored = setup();
+    for (const entry of JSON.parse(JSON.stringify(log))) restored.relay.record(entry);
+    const result = await restored.relay.call("tools/call", {
+      name: "get_message",
+      arguments: { message_id: id },
+    });
+    assert.match(JSON.stringify(result), new RegExp(`元依頼 ${r}`));
+    await restored.relay.send({ request_ref: "p", kind: "progress", text: `${id}\r\n進捗` }, false);
+    assert.deepEqual(restored.calls[0].slice(0, 2), ["term_owner", `Dot: 進み具合 ${r}`]);
+  }
+});
+test("failed terminal falls back", async () => {
+  const { relay, sub, log, calls } = setup("term_default");
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, reply_to: "term_gone" })).message_id;
+  await relay.send({ ...post.arguments, text: r }, false);
+  assert.deepEqual(
+    calls.map((c) => c[0]),
+    ["term_gone", "term_default"],
+  );
+  assert.deepEqual(
+    log.slice(-2).map((e) => "status" in e && e.status),
+    ["failed", "delivered"],
+  );
 });
 test("mini renew", async () => {
   const { relay, sub, ids } = setup();
@@ -87,4 +136,31 @@ test("mini key", () => {
   assert(!authorized(false, { "x-relay-forwarder": "wrong" }, key));
   assert(authorized(false, { "x-relay-forwarder": key }, key));
   assert(authorized(true, { authorization: `Bearer ${key}` }, key));
+});
+
+test("chat receives the complete envelope as one argument", async () => {
+  const { relay, sub, calls } = setup();
+  await relay.call("events/subscribe", sub);
+  const to = `orca_session_id:${randomUUID()}`;
+  const r = (await relay.send({ ...input, reply_to: to })).message_id;
+  await relay.send({ ...post.arguments, text: `${r}\n結果` }, false);
+  const [target, subject, text] = calls[0];
+  assert.match(text, /Dot｜最終.*結果/s);
+  assert.deepEqual(command(target, subject, text).args, ["agent", "send", to, text, "--json"]);
+  assert.deepEqual(command("term_demo", subject, text), {
+    args: [
+      "orchestration",
+      "send",
+      "--to",
+      "term_demo",
+      "--subject",
+      `Dot: 最終 ${r}`,
+      "--type",
+      "question",
+      "--body-file",
+      "-",
+      "--json",
+    ],
+    stdin: text,
+  });
 });

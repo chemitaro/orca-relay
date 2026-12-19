@@ -34,6 +34,7 @@ export function envelope(
   message_id: string,
   input: Pick<Post, "kind" | "text">,
   estimateAt?: string,
+  original?: string,
 ) {
   const { kind, text: body } = input;
   check(
@@ -59,7 +60,7 @@ export function envelope(
     : actions[kind as keyof typeof actions];
   const heading = dot
     ? `Dot｜${label}｜発言 ${message_id}｜表示 ${message_id}｜v2${extra}`
-    : `Orca 固定会話｜${label}｜発言 ${message_id}｜v2`;
+    : `Orca｜${label}｜発言 ${message_id}｜v2${original && (kind === "message" || kind === "answer") ? `｜元依頼 ${original}` : ""}`;
   const lines = [heading, guidance, `BEGIN ${message_id}`, body, `END ${message_id}`];
   if (dot) {
     const fence = "`".repeat(
@@ -69,7 +70,7 @@ export function envelope(
     lines.push(fence);
   }
   checkDisplaySize(lines, dot ? "orca" : "dot");
-  return { lines };
+  return { lines, label };
 }
 
 export function checkDisplaySize(lines: string[], recipient: "dot" | "orca") {
