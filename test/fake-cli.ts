@@ -12,7 +12,7 @@ try {
   const body = 'Dot｜最終\n`echo` "quoted"\n本文';
   const subject = "Dot｜最終 demo";
   const send = delivery(executable);
-  for (const [to, args, input, path] of [
+  for (const [to, args, input] of [
     [
       chat,
       [
@@ -31,7 +31,6 @@ try {
         "--json",
       ],
       body,
-      "orchestration",
     ],
     [
       "bot:Demo Bot",
@@ -51,9 +50,7 @@ try {
         "--json",
       ],
       body,
-      "orchestration",
     ],
-    [chat, ["agent", "send", chat, body, "--json"], "", "agent"],
     [
       "term_demo",
       [
@@ -72,7 +69,6 @@ try {
         "--json",
       ],
       body,
-      "orchestration",
     ],
   ] as const) {
     writeFileSync(
@@ -85,7 +81,7 @@ console.log(JSON.stringify({ok:true}));
 `,
       { mode: 0o700 },
     );
-    await send(to, subject, body, path);
+    await send(to, subject, body);
   }
   for (const exit of [0, 1]) {
     writeFileSync(
@@ -96,7 +92,7 @@ console.log(JSON.stringify({ok:false,error:{code:"no_active_sender_terminal",mes
 process.exitCode=${exit};
 `,
     );
-    await assert.rejects(send(chat, subject, body, "orchestration"), {
+    await assert.rejects(send(chat, subject, body), {
       message: "no_active_sender_terminal: Pass --from with your own terminal handle",
     });
   }
@@ -107,7 +103,7 @@ console.error("private diagnostic");
 process.exitCode=2;
 `,
   );
-  await assert.rejects(send(chat, subject, body, "agent"), {
+  await assert.rejects(send(chat, subject, body), {
     message: "Orca CLI exited with code 2",
   });
 } finally {

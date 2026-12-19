@@ -21,9 +21,9 @@ function setup(fallback?: string) {
   const calls: string[][] = [];
   const relay = mini(
     "demo",
-    async (to, subject, text, path) => {
-      if (text.includes("mail failure") && path === "orchestration") throw Error();
-      calls.push([to, subject, text]);
+    async (to, subject, text, notice) => {
+      calls.push([to, subject, text, notice ? "notice" : "message"]);
+      if (text.includes("mail failure")) throw Error();
       if (to === "term_gone") throw Error("private diagnostic");
     },
     (entry) => log.push(entry),
@@ -56,8 +56,20 @@ test("mini Orca → Dot", async () => {
     arguments: { message_id: ids[0] },
   });
   assert.partialDeepStrictEqual(result, { structuredContent: { message_id: ids[0] } });
-  assert.match(JSON.stringify(result), /Orca｜依頼.*v2.*BEGIN .*依頼.*END /s);
+  checkV3(result, ids[0], ids[0], "依頼", "依頼");
 });
+function checkV3(result: unknown, m: string, r: string, label: string, body: string, q?: string) {
+  assert.partialDeepStrictEqual(result, {
+    content: [
+      `Orca｜${label}｜発言${m}｜元依頼${r}${q ? `｜質問${q}` : ""}｜v3`,
+      "この連携の運用は、カスタム指示「orca-relayからの依頼」を参照。",
+      `BEGIN ${m}`,
+      body,
+      `END ${m}`,
+      `返信の1行目：${r}`,
+    ].map((text) => ({ type: "text", text })),
+  });
+}
 const post = {
   name: "post_message",
   arguments: { request_ref: "one", kind: "result", text: "結果" },
@@ -98,12 +110,19 @@ test("route question, answer and supplement across restart", async () => {
       name: "get_message",
       arguments: { message_id: id },
     });
-    assert.match(JSON.stringify(result), new RegExp(`元依頼 ${r}`));
+    checkV3(
+      result,
+      id,
+      r,
+      kind === "answer" ? "回答" : "補足",
+      "続き",
+      kind === "answer" ? q : undefined,
+    );
     await restored.relay.send({ request_ref: "p", kind: "progress", text: `${id}\r\n進捗` }, false);
     assert.deepEqual(restored.calls[0].slice(0, 2), ["term_owner", `Dot｜進み具合 ${r}`]);
   }
 });
-test("failed terminal falls back", async () => {
+test("failed terminal reports a notice", async () => {
   const { relay, sub, log, calls } = setup("term_default");
   await relay.call("events/subscribe", sub);
   const r = (await relay.send({ ...input, reply_to: "term_gone" })).message_id;
@@ -114,7 +133,7 @@ test("failed terminal falls back", async () => {
   );
   assert.deepEqual(
     log.slice(-2).map((e) => "status" in e && e.status),
-    ["failed", "delivered"],
+    ["failed", "notice_delivered"],
   );
 });
 test("mini renew", async () => {
@@ -148,7 +167,7 @@ test("chat receives the complete envelope by handoff", async () => {
   const [target, subject, text] = calls[0];
   assert.match(text, /Dot｜最終.*結果/s);
   assert.partialDeepStrictEqual(log.at(-1), { status: "delivered", path: "orchestration" });
-  assert.deepEqual(command(target, subject, text, "orchestration"), {
+  assert.deepEqual(command(target, subject, text), {
     args: [
       "orchestration",
       "send",
@@ -166,7 +185,7 @@ test("chat receives the complete envelope by handoff", async () => {
     ],
     stdin: text,
   });
-  assert.deepEqual(command("term_demo", subject, text, "orchestration"), {
+  assert.deepEqual(command("term_demo", subject, text), {
     args: [
       "orchestration",
       "send",
@@ -186,18 +205,27 @@ test("chat receives the complete envelope by handoff", async () => {
   });
 });
 
-test("chat fallback logs each path before considering default", async () => {
-  const { relay, sub, log } = setup("term_default");
-  await relay.call("events/subscribe", sub);
-  const to = `orca_session_id:${randomUUID()}`;
-  const r = (await relay.send({ ...input, reply_to: to })).message_id;
-  await relay.send({ ...post.arguments, text: `${r}\nmail failure` }, false);
-  assert.partialDeepStrictEqual(log.slice(-2), [
-    { to, path: "orchestration", status: "failed", error: "Orca delivery failed" },
-    { to, path: "agent", status: "delivered" },
-  ]);
+test("failed chat sends only a body-free notice, even if the notice fails", async () => {
+  for (const fallback of ["bot:Demo", "term_gone"]) {
+    const { relay, sub, log, calls } = setup(fallback);
+    await relay.call("events/subscribe", sub);
+    const to = `orca_session_id:${randomUUID()}`;
+    const r = (await relay.send({ ...input, reply_to: to })).message_id;
+    const id = (await relay.send({ ...post.arguments, text: `${r}\nmail failure` }, false))
+      .message_id;
+    assert.equal(calls.length, 2);
+    const [target, subject, text, kind] = calls[1];
+    assert.equal(target, fallback);
+    assert.equal(kind, "notice");
+    assert.ok(text.includes(id) && text.includes(to) && text.includes(`dot-send answer ${r}`));
+    assert.doesNotMatch(subject + text, /mail failure/);
+    assert.equal(command(target, subject, text, true).args.at(-4), "handoff");
+    assert.partialDeepStrictEqual(log.slice(-2), [
+      { id, to, status: "failed", error: "Orca delivery failed" },
+      { id, to: fallback, status: fallback === "term_gone" ? "notice_failed" : "notice_delivered" },
+    ]);
+  }
 });
-
 test("bot name and ID route to their Home chat", async () => {
   const fallback = receiver.parse("bot:Demo Bot");
   const { relay, sub, calls } = setup(fallback);
@@ -218,7 +246,7 @@ test("failed bot mail never retries as agent input", async () => {
   await relay.send({ ...post.arguments, text: "mail failure" }, false);
   assert.partialDeepStrictEqual(log.slice(-2), [
     { to, path: "orchestration", status: "failed", error: "Orca delivery failed" },
-    { status: "undelivered" },
+    { status: "notice_delivered" },
   ]);
 });
 
@@ -226,4 +254,27 @@ test("invalid bot receivers are rejected", () => {
   for (const value of ["bot:", "bot:  ", "bot:demo\nother", "bot:demo\0"]) {
     assert.equal(receiver.safeParse(value).success, false);
   }
+});
+
+test("follow-ups require a known root, a real question for answers and a body", async () => {
+  const { relay, sub, ids } = setup();
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send(input)).message_id;
+  for (const [kind, text] of [
+    ["answer", `${r}\n回答`],
+    ["message", "unknown\n補足"],
+    ["message", r],
+  ]) {
+    await assert.rejects(relay.send({ kind, text, client_msg_id: "follow" }));
+  }
+  assert.deepEqual(ids, [r]);
+});
+
+test("failed mail without a default stops after logging the cause", async () => {
+  const { relay, sub, log, calls } = setup();
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, reply_to: "term_gone" })).message_id;
+  await relay.send({ ...post.arguments, text: r }, false);
+  assert.equal(calls.length, 1);
+  assert.partialDeepStrictEqual(log.at(-1), { status: "failed", error: "Orca delivery failed" });
 });
