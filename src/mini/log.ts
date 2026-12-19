@@ -1,11 +1,13 @@
+import { readFileSync, truncateSync, writeFileSync } from "node:fs";
 import type { Entry } from "./relay.ts";
 
-// Return the separator needed before the next append. Restoration never writes.
+// Return the separator needed before the next append.
 export function restore(
-  data: Buffer,
+  file: string,
   record: (entry: Entry) => void,
   warn: (message: string) => void = console.error,
 ) {
+  const data = readFileSync(file);
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   for (let offset = 0; offset < data.length; ) {
     const newline = data.indexOf(10, offset);
@@ -17,8 +19,13 @@ export function restore(
         entry = JSON.parse(decoder.decode(data.subarray(offset, end)));
       } catch {
         if (next < data.length) throw Error(`mini.jsonl: invalid JSON at byte offset ${offset}`);
-        warn(`mini.jsonl: skipped invalid final line at byte offset ${offset}`);
-        break;
+        writeFileSync(`${file}.truncated-${Date.now()}`, data.subarray(offset), {
+          flag: "wx",
+          mode: 0o600,
+        });
+        truncateSync(file, offset);
+        warn(`mini.jsonl: backed up and truncated invalid final line at byte offset ${offset}`);
+        return "";
       }
       record(entry);
     }

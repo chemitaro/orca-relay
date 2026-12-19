@@ -49,7 +49,7 @@ if (op === "send") {
     },
     receiver.optional().parse(attach.default_reply_to),
   );
-  if (existsSync(log)) separator = restore(readFileSync(log), relay.record);
+  if (existsSync(log)) separator = restore(log, relay.record);
   for (const local of [true, false]) {
     const server = createServer(async (req, res) => {
       let id = null;
