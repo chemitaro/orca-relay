@@ -1,8 +1,12 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 
-export function command(to: string, subject: string, text: string) {
-  return to.startsWith("term_")
+export type DeliveryPath = "orchestration" | "agent";
+export function paths(to: string): DeliveryPath[] {
+  return to.startsWith("term_") ? ["orchestration"] : ["orchestration", "agent"];
+}
+export function command(to: string, subject: string, text: string, path: DeliveryPath) {
+  return path === "orchestration"
     ? {
         args: [
           "orchestration",
@@ -12,7 +16,7 @@ export function command(to: string, subject: string, text: string) {
           "--subject",
           subject,
           "--type",
-          "question",
+          to.startsWith("term_") ? "question" : "handoff",
           "--body-file",
           "-",
           "--json",
@@ -23,8 +27,8 @@ export function command(to: string, subject: string, text: string) {
 }
 
 export function delivery(executable: string) {
-  return async (to: string, subject: string, text: string) => {
-    const { args, stdin } = command(to, subject, text);
+  return async (to: string, subject: string, text: string, path: DeliveryPath) => {
+    const { args, stdin } = command(to, subject, text, path);
     const run = promisify(execFile)(executable, args, {
       env: {},
       timeout: 10000,

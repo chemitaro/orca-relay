@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { z } from "zod";
+import { type DeliveryPath, paths } from "./delivery.ts";
 import { envelope } from "./envelope.ts";
 export function equal(a: string, b: string) {
   const x = Buffer.from(a),
@@ -28,7 +29,7 @@ export type Entry =
       original?: string;
       reply_to?: string;
     }
-  | { id: string; status: "delivered" | "failed" | "undelivered"; to?: string }
+  | { id: string; status: "delivered" | "failed" | "undelivered"; to?: string; path?: DeliveryPath }
   | { failed: string };
 export const receiver = z.union([
   z.string().regex(/^term_[a-zA-Z0-9_-]+$/),
@@ -40,7 +41,7 @@ const outgoing = post
 const content = (lines: string[]) => ({ content: lines.map((text) => ({ type: "text", text })) });
 export function mini(
   context: string,
-  deliver: (to: string, subject: string, text: string) => Promise<void>,
+  deliver: (to: string, subject: string, text: string, path: DeliveryPath) => Promise<void>,
   append: (entry: Entry) => void,
   net: Network,
   initial?: Subscription,
@@ -140,14 +141,16 @@ export function mini(
       const primary = original && receivers.get(original);
       for (const to of new Set([primary, fallback])) {
         if (!to) continue;
-        try {
-          await deliver(to, `Dot: ${label} ${original ?? id}`, lines.join("\n"));
-        } catch {
-          log({ id, status: "failed", to });
-          continue;
+        for (const path of paths(to)) {
+          try {
+            await deliver(to, `Dot｜${label} ${original ?? id}`, lines.join("\n"), path);
+          } catch {
+            log({ id, status: "failed", to, path });
+            continue;
+          }
+          log({ id, status: "delivered", to, path });
+          return { message_id: id };
         }
-        log({ id, status: "delivered", to });
-        return { message_id: id };
       }
       log({ id, status: "undelivered" });
       return { message_id: id };

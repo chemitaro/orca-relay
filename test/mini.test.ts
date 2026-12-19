@@ -21,7 +21,8 @@ function setup(fallback?: string) {
   const calls: string[][] = [];
   const relay = mini(
     "demo",
-    async (to, subject, text) => {
+    async (to, subject, text, path) => {
+      if (text.includes("mail failure") && path === "orchestration") throw Error();
       calls.push([to, subject, text]);
       if (to === "term_gone") throw Error();
     },
@@ -99,7 +100,7 @@ test("route question, answer and supplement across restart", async () => {
     });
     assert.match(JSON.stringify(result), new RegExp(`元依頼 ${r}`));
     await restored.relay.send({ request_ref: "p", kind: "progress", text: `${id}\r\n進捗` }, false);
-    assert.deepEqual(restored.calls[0].slice(0, 2), ["term_owner", `Dot: 進み具合 ${r}`]);
+    assert.deepEqual(restored.calls[0].slice(0, 2), ["term_owner", `Dot｜進み具合 ${r}`]);
   }
 });
 test("failed terminal falls back", async () => {
@@ -138,23 +139,39 @@ test("mini key", () => {
   assert(authorized(true, { authorization: `Bearer ${key}` }, key));
 });
 
-test("chat receives the complete envelope as one argument", async () => {
-  const { relay, sub, calls } = setup();
+test("chat receives the complete envelope by handoff", async () => {
+  const { relay, sub, calls, log } = setup();
   await relay.call("events/subscribe", sub);
   const to = `orca_session_id:${randomUUID()}`;
   const r = (await relay.send({ ...input, reply_to: to })).message_id;
   await relay.send({ ...post.arguments, text: `${r}\n結果` }, false);
   const [target, subject, text] = calls[0];
   assert.match(text, /Dot｜最終.*結果/s);
-  assert.deepEqual(command(target, subject, text).args, ["agent", "send", to, text, "--json"]);
-  assert.deepEqual(command("term_demo", subject, text), {
+  assert.partialDeepStrictEqual(log.at(-1), { status: "delivered", path: "orchestration" });
+  assert.deepEqual(command(target, subject, text, "orchestration"), {
+    args: [
+      "orchestration",
+      "send",
+      "--to",
+      to,
+      "--subject",
+      `Dot｜最終 ${r}`,
+      "--type",
+      "handoff",
+      "--body-file",
+      "-",
+      "--json",
+    ],
+    stdin: text,
+  });
+  assert.deepEqual(command("term_demo", subject, text, "orchestration"), {
     args: [
       "orchestration",
       "send",
       "--to",
       "term_demo",
       "--subject",
-      `Dot: 最終 ${r}`,
+      `Dot｜最終 ${r}`,
       "--type",
       "question",
       "--body-file",
@@ -163,4 +180,16 @@ test("chat receives the complete envelope as one argument", async () => {
     ],
     stdin: text,
   });
+});
+
+test("chat fallback logs each path before considering default", async () => {
+  const { relay, sub, log } = setup("term_default");
+  await relay.call("events/subscribe", sub);
+  const to = `orca_session_id:${randomUUID()}`;
+  const r = (await relay.send({ ...input, reply_to: to })).message_id;
+  await relay.send({ ...post.arguments, text: `${r}\nmail failure` }, false);
+  assert.partialDeepStrictEqual(log.slice(-2), [
+    { to, path: "orchestration", status: "failed" },
+    { to, path: "agent", status: "delivered" },
+  ]);
 });

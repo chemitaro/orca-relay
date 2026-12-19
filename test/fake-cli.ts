@@ -9,10 +9,28 @@ try {
   const executable = join(dir, "orca.cjs");
   const chat = `orca_session_id:${randomUUID()}`;
   const body = 'Dot｜最終\n`echo` "quoted"\n本文';
-  const subject = "Dot: 最終 demo";
+  const subject = "Dot｜最終 demo";
   const send = delivery(executable);
-  for (const [to, args, input] of [
-    [chat, ["agent", "send", chat, body, "--json"], ""],
+  for (const [to, args, input, path] of [
+    [
+      chat,
+      [
+        "orchestration",
+        "send",
+        "--to",
+        chat,
+        "--subject",
+        subject,
+        "--type",
+        "handoff",
+        "--body-file",
+        "-",
+        "--json",
+      ],
+      body,
+      "orchestration",
+    ],
+    [chat, ["agent", "send", chat, body, "--json"], "", "agent"],
     [
       "term_demo",
       [
@@ -29,6 +47,7 @@ try {
         "--json",
       ],
       body,
+      "orchestration",
     ],
   ] as const) {
     writeFileSync(
@@ -41,7 +60,7 @@ console.log(JSON.stringify({ok:true}));
 `,
       { mode: 0o700 },
     );
-    await send(to, subject, body);
+    await send(to, subject, body, path);
   }
 } finally {
   rmSync(dir, { recursive: true });
