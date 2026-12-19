@@ -24,4 +24,6 @@
 >
 > 通知の message_id で get_message を呼んでください。返信では、元依頼の ID（依頼の structuredContent.message_id または見出しの元依頼）を本文の1行目に単独で書いてください。post_message に context_ref、毎回新しい client_msg_id、kind（progress、question、result）、text を渡してください。簡易形なら毎回新しい request_ref と kind、text を使います。
 
-購読成功後に送信します。最後に確認できた購読先と署名用の秘密は mini-subscription.json に保存します。購読解除は events/unsubscribe です。mini.jsonl は本文を含む追記ログで、再起動時に重複判定と元依頼・配送先の対応を復元します。両ファイルとも非公開で保管してください。同方向の同じ ID は再配送しません。CLI の受理を delivered、失敗を failed、失敗通知の成否を notice_delivered または notice_failed と記録します。配送失敗時の error には、コマンド引数や出力の原文を含めず、判別できた原因や終了コードを記録します。届け先がない場合は undelivered を記録して処理を続けます。表示完了の確認や自動再送は行いません。
+購読成功後に送信します。最後に確認できた購読先と署名用の秘密は mini-subscription.json に保存します。購読解除は events/unsubscribe です。mini.jsonl は本文を含む追記ログで、再起動時に重複判定と元依頼・配送先の対応を復元します。両ファイルとも非公開で保管してください。同方向の同じ ID は再配送しません。Dot の重複投稿には message_id と duplicate に加え、記録済みの元依頼 ID が分かる場合は original を返します。CLI の受理を delivered、失敗を failed、失敗通知の成否を notice_delivered または notice_failed と記録します。配送失敗時の error には、コマンド引数や出力の原文を含めず、判別できた原因や終了コードを記録します。届け先がない場合は undelivered を記録して処理を続けます。表示完了の確認や自動再送は行いません。
+
+起動時に mini.jsonl の最終行だけが解析できない場合は、断片を同じディレクトリの `mini.jsonl.truncated-<タイムスタンプ>`（Unix 時刻のミリ秒）に退避してから、ログを直前の完全な行の末尾まで切り詰めます。標準エラーには破損行の先頭のバイト位置（0 起算）を一度出します。退避ファイルも非公開で保管してください。退避に失敗した場合や途中の行が壊れている場合は、ログを変更せずに起動を停止します。正常な最終行に改行がない場合は次の追記時に改行を補います。

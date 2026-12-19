@@ -145,7 +145,10 @@ export function mini(
     if ("context_ref" in p && p.context_ref !== context) throw Error();
     const key = JSON.stringify([local, "request_ref" in p ? p.request_ref : p.client_msg_id]);
     const prior = seen.get(key);
-    if (prior) return { message_id: prior, duplicate: true };
+    if (prior) {
+      const original = !local && roots.get(prior);
+      return { message_id: prior, duplicate: true, ...(original ? { original } : {}) };
+    }
     if (local && !active) throw Error();
     const id = token();
     const first = p.text.split(/\r?\n/, 1)[0];
