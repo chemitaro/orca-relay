@@ -3,7 +3,7 @@ import { promisify } from "node:util";
 
 export type DeliveryPath = "orchestration" | "agent";
 export function paths(to: string): DeliveryPath[] {
-  return to.startsWith("term_") ? ["orchestration"] : ["orchestration", "agent"];
+  return to.startsWith("orca_session_id:") ? ["orchestration", "agent"] : ["orchestration"];
 }
 export function command(to: string, subject: string, text: string, path: DeliveryPath) {
   return path === "orchestration"

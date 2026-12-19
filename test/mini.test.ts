@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { command } from "../src/mini/delivery.ts";
-import { authorized, type Entry, mini } from "../src/mini/relay.ts";
+import { authorized, type Entry, mini, receiver } from "../src/mini/relay.ts";
 import { name, sign } from "../src/mini/webhook.ts";
 
 function setup(fallback?: string) {
@@ -192,4 +192,34 @@ test("chat fallback logs each path before considering default", async () => {
     { to, path: "orchestration", status: "failed" },
     { to, path: "agent", status: "delivered" },
   ]);
+});
+
+test("bot name and ID route to their Home chat", async () => {
+  const fallback = receiver.parse("bot:Demo Bot");
+  const { relay, sub, calls } = setup(fallback);
+  await relay.call("events/subscribe", sub);
+  const to = `bot:${randomUUID()}`;
+  const r = (await relay.send({ ...input, reply_to: to })).message_id;
+  await relay.send({ ...post.arguments, text: r }, false);
+  await relay.send({ ...post.arguments, request_ref: "unknown", text: "unknown" }, false);
+  assert.deepEqual(
+    calls.map(([target]) => target),
+    [to, fallback],
+  );
+});
+
+test("failed bot mail never retries as agent input", async () => {
+  const to = "bot:Demo";
+  const { relay, log } = setup(to);
+  await relay.send({ ...post.arguments, text: "mail failure" }, false);
+  assert.partialDeepStrictEqual(log.slice(-2), [
+    { to, path: "orchestration", status: "failed" },
+    { status: "undelivered" },
+  ]);
+});
+
+test("invalid bot receivers are rejected", () => {
+  for (const value of ["bot:", "bot:  ", "bot:demo\nother", "bot:demo\0"]) {
+    assert.equal(receiver.safeParse(value).success, false);
+  }
 });
