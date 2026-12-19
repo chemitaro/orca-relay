@@ -1,0 +1,22 @@
+{
+  "name": "orca-relay",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "26.15.0"
+  },
+  "scripts": {
+    "lint": "biome check src test package.json tsconfig.json biome.json",
+    "typecheck": "tsc --noEmit",
+    "focus": "sh test/focus.sh",
+    "test": "npm run focus -- test/*.test.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11",
+    "@types/node": "26.6.12",
+    "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  }
+}
