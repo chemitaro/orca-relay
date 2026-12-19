@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { delivery } from "./delivery.ts";
+import { restore } from "./log.ts";
 import { authorized, mini, receiver } from "./relay.ts";
 import { network } from "./webhook.ts";
 
@@ -32,10 +33,14 @@ if (op === "send") {
   const log = file("mini.jsonl"),
     sub = "mini-subscription.json";
   const attach = existsSync(file("attach.json")) ? JSON.parse(read("attach.json")) : {};
+  let separator = "";
   const relay = mini(
     config.context,
     delivery(config.executable),
-    (entry) => appendFileSync(log, `${JSON.stringify(entry)}\n`),
+    (entry) => {
+      appendFileSync(log, `${separator}${JSON.stringify(entry)}\n`);
+      separator = "";
+    },
     network,
     existsSync(file(sub)) ? (JSON.parse(read(sub)) ?? undefined) : undefined,
     (s) => {
@@ -44,8 +49,7 @@ if (op === "send") {
     },
     receiver.optional().parse(attach.default_reply_to),
   );
-  if (existsSync(log))
-    for (const line of read("mini.jsonl").split("\n")) if (line) relay.record(JSON.parse(line));
+  if (existsSync(log)) separator = restore(readFileSync(log), relay.record);
   for (const local of [true, false]) {
     const server = createServer(async (req, res) => {
       let id = null;
