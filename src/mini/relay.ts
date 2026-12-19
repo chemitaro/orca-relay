@@ -32,6 +32,7 @@ export type Entry =
   | { id: string; status: "delivered" | "failed" | "undelivered"; to?: string; path?: DeliveryPath }
   | { failed: string };
 export const receiver = z.union([
+  z.string().regex(/^bot:[^\s\p{Cc}](?:[^\p{Cc}\p{Zl}\p{Zp}]*[^\s\p{Cc}])?$/u),
   z.string().regex(/^term_[a-zA-Z0-9_-]+$/),
   z.string().regex(/^orca_session_id:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/),
 ]);

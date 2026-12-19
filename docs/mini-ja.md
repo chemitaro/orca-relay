@@ -10,9 +10,9 @@
 
 購読成功後、`node <中継>/src/mini/main.ts <専用ディレクトリ> send` の標準入力に JSON を一度渡します。本文をシェルの命令に展開しないでください。
 
-- 依頼は kind に request、text に本文、client_msg_id に発言ごとに一意の ID を指定します。任意の reply_to に依頼元の `orca_session_id:<uuid>` または `term_<id>` を指定します。返った message_id が元依頼の ID（R）です。
+- 依頼は kind に request、text に本文、client_msg_id に発言ごとに一意の ID を指定します。任意の reply_to に依頼元の `orca_session_id:<uuid>`、`term_<id>`、または `bot:<名前またはID>` を指定します。返った message_id が元依頼の ID（R）です。
 - 補足（message）は R、回答（answer）は質問の message_id を本文の1行目に単独で書きます。中継は対応が分かると見出しに「元依頼 〈R〉」を加えます。配送先は最初の依頼で決まり、補足や回答では変わりません。
-- 返信は Orca CLI が `orchestration send` でエージェントメールとして届けます。チャットには handoff、端末には question を使います。チャットへのメール送信に失敗した場合は同じ宛先に agent send で送り、その経路では通常の入力として表示されます。依頼が不明、reply_to が未指定、または配送失敗の場合は、専用ディレクトリの attach.json に任意で設定する `default_reply_to`（reply_to と同じ形式）を使います。設定変更後は再起動します。旧 automation は使いません。
+- 返信は Orca CLI が `orchestration send` でエージェントメールとして届けます。チャットと bot には handoff、端末には question を使います。会話 ID を指定したチャットへのメール送信に失敗した場合は同じ宛先に agent send で送り、その経路では通常の入力として表示されます。依頼が不明、reply_to が未指定、または配送失敗の場合は、専用ディレクトリの attach.json に任意で設定する `default_reply_to`（reply_to と同じ形式）を使います。既定の宛先を bot にする場合は `{"default_reply_to":"bot:Demo"}` の Demo を対象の名前または ID に置き換えます。bot には毎回その時点の Home チャットへ送り、失敗しても agent send は使いません。設定変更後は再起動します。旧 automation は使いません。
 
 ## Dot に渡す文
 
