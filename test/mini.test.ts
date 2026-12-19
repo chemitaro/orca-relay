@@ -24,7 +24,7 @@ function setup(fallback?: string) {
     async (to, subject, text, path) => {
       if (text.includes("mail failure") && path === "orchestration") throw Error();
       calls.push([to, subject, text]);
-      if (to === "term_gone") throw Error();
+      if (to === "term_gone") throw Error("private diagnostic");
     },
     (entry) => log.push(entry),
     {
@@ -152,6 +152,8 @@ test("chat receives the complete envelope by handoff", async () => {
     args: [
       "orchestration",
       "send",
+      "--from",
+      "orca-relay",
       "--to",
       to,
       "--subject",
@@ -168,6 +170,8 @@ test("chat receives the complete envelope by handoff", async () => {
     args: [
       "orchestration",
       "send",
+      "--from",
+      "orca-relay",
       "--to",
       "term_demo",
       "--subject",
@@ -189,7 +193,7 @@ test("chat fallback logs each path before considering default", async () => {
   const r = (await relay.send({ ...input, reply_to: to })).message_id;
   await relay.send({ ...post.arguments, text: `${r}\nmail failure` }, false);
   assert.partialDeepStrictEqual(log.slice(-2), [
-    { to, path: "orchestration", status: "failed" },
+    { to, path: "orchestration", status: "failed", error: "Orca delivery failed" },
     { to, path: "agent", status: "delivered" },
   ]);
 });
@@ -213,7 +217,7 @@ test("failed bot mail never retries as agent input", async () => {
   const { relay, log } = setup(to);
   await relay.send({ ...post.arguments, text: "mail failure" }, false);
   assert.partialDeepStrictEqual(log.slice(-2), [
-    { to, path: "orchestration", status: "failed" },
+    { to, path: "orchestration", status: "failed", error: "Orca delivery failed" },
     { status: "undelivered" },
   ]);
 });

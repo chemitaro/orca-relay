@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 // Standalone integration check. Only the generated fake CLI is started.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -17,6 +18,8 @@ try {
       [
         "orchestration",
         "send",
+        "--from",
+        "orca-relay",
         "--to",
         chat,
         "--subject",
@@ -35,6 +38,8 @@ try {
       [
         "orchestration",
         "send",
+        "--from",
+        "orca-relay",
         "--to",
         "bot:Demo Bot",
         "--subject",
@@ -54,6 +59,8 @@ try {
       [
         "orchestration",
         "send",
+        "--from",
+        "orca-relay",
         "--to",
         "term_demo",
         "--subject",
@@ -80,6 +87,29 @@ console.log(JSON.stringify({ok:true}));
     );
     await send(to, subject, body, path);
   }
+  for (const exit of [0, 1]) {
+    writeFileSync(
+      executable,
+      `#!${process.execPath}
+console.error("private diagnostic");
+console.log(JSON.stringify({ok:false,error:{code:"no_active_sender_terminal",message:"private data"}}));
+process.exitCode=${exit};
+`,
+    );
+    await assert.rejects(send(chat, subject, body, "orchestration"), {
+      message: "no_active_sender_terminal: Pass --from with your own terminal handle",
+    });
+  }
+  writeFileSync(
+    executable,
+    `#!${process.execPath}
+console.error("private diagnostic");
+process.exitCode=2;
+`,
+  );
+  await assert.rejects(send(chat, subject, body, "agent"), {
+    message: "Orca CLI exited with code 2",
+  });
 } finally {
   rmSync(dir, { recursive: true });
 }
