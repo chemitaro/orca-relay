@@ -2,7 +2,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { z } from "zod";
 import { deliveryErrorText } from "./delivery.ts";
-import { envelope } from "./envelope.ts";
+import { DisplaySizeError, envelope } from "./envelope.ts";
 export function equal(a: string, b: string) {
   const x = Buffer.from(a),
     y = Buffer.from(b);
@@ -11,7 +11,7 @@ export function equal(a: string, b: string) {
 const version = "2025-11-25";
 export const versions = [version, "2025-06-18", "2025-03-26"];
 
-import { dailyDefinitions, dailySchemas, post, tools } from "./schema.ts";
+import { dailyDefinitions, dailySchemas, dotLimit, post, tools } from "./schema.ts";
 import { events, type Network, name, publicAddress, remove, sign, subscribe } from "./webhook.ts";
 
 const token = () => randomBytes(24).toString("base64url");
@@ -43,10 +43,27 @@ export const receiver = z.union([
   z.string().regex(/^term_[a-zA-Z0-9_-]+$/),
   z.string().regex(/^orca_session_id:[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/),
 ]);
-const outgoing = post
-  .pick({ client_msg_id: true, text: true, reply_ref: true })
-  .extend({ reply_to: receiver.optional(), kind: z.enum(["request", "answer", "message"]) });
+const outgoing = post.pick({ client_msg_id: true, text: true, reply_ref: true }).extend({
+  text: post.shape.text.refine((value) => Buffer.byteLength(value) <= 8192),
+  reply_to: receiver.optional(),
+  kind: z.enum(["request", "answer", "message"]),
+});
 const content = (lines: string[]) => ({ content: lines.map((text) => ({ type: "text", text })) });
+function report(structuredContent: object) {
+  return { ...content([JSON.stringify(structuredContent)]), structuredContent };
+}
+function rejectPost(reason: string, details: object = {}) {
+  return {
+    ...report({
+      status: "rejected",
+      saved: false,
+      reason,
+      ...details,
+      note: "今回は保存していません。修正して再送できます。",
+    }),
+    isError: true,
+  };
+}
 export function mini(
   context: string,
   deliver: (to: string, subject: string, text: string, notice?: boolean) => Promise<void>,
@@ -61,8 +78,21 @@ export function mini(
     roots = new Map<string, string>(),
     receivers = new Map<string, string>(),
     seen = new Map<string, string>();
+  const receipts = new Map<
+    string,
+    { message_id: string; saved: true; delivery: string; reason?: string }
+  >();
   function record(entry: Entry) {
+    if ("status" in entry && !entry.status.startsWith("notice_")) {
+      const row = receipts.get(entry.id);
+      if (row) {
+        row.delivery = entry.status;
+        row.reason = entry.status === "failed" ? entry.error || "Orca delivery failed" : undefined;
+      }
+    }
     if ("key" in entry) {
+      if (!entry.local && entry.original)
+        receipts.set(entry.id, { message_id: entry.id, saved: true, delivery: "undelivered" });
       if (entry.original) {
         roots.set(entry.id, entry.original);
         if (entry.local && entry.original === entry.id && entry.reply_to)
@@ -140,9 +170,11 @@ export function mini(
     log({ ...target, status: notice ? "notice_delivered" : "delivered" });
     return true;
   }
+  class Rejection extends Error {}
   async function send(raw: unknown, local = true) {
     const p = local ? outgoing.parse(raw) : dailySchemas.post_message.parse(raw);
-    if ("context_ref" in p && p.context_ref !== context) throw Error();
+    if ("context_ref" in p && p.context_ref !== context)
+      throw new Rejection("context_ref が一致しません。");
     const key = JSON.stringify([local, "request_ref" in p ? p.request_ref : p.client_msg_id]);
     const prior = seen.get(key);
     if (prior) {
@@ -157,14 +189,26 @@ export function mini(
     if (reference !== undefined && (!original || !p.text.slice(first.length).trim())) throw Error();
     if (local && p.kind === "answer" && !messages.get(first)?.[1]?.startsWith("Dot｜質問｜"))
       throw Error();
-    const { lines, label } = envelope(
-      !local,
-      id,
-      p,
-      "estimate_at" in p && typeof p.estimate_at === "string" ? p.estimate_at : undefined,
-      original,
-      p.kind === "answer" ? reference : undefined,
-    );
+    const { lines, label } = prepare();
+    function prepare() {
+      try {
+        return envelope(
+          !local,
+          id,
+          p,
+          "estimate_at" in p && typeof p.estimate_at === "string" ? p.estimate_at : undefined,
+          original,
+          p.kind === "answer" ? reference : undefined,
+        );
+      } catch (error) {
+        if (local) throw error;
+        throw new Rejection(
+          error instanceof DisplaySizeError
+            ? error.message
+            : "種類・本文の制御文字・予定時刻を確認してください。",
+        );
+      }
+    }
     log({
       key,
       id,
@@ -251,8 +295,49 @@ export function mini(
         };
       case "tools/call": {
         const t = z.object({ name: z.string(), arguments: z.unknown() }).parse(params);
-        if (t.name === "post_message")
-          return content([JSON.stringify(await send(t.arguments, false))]);
+        if (t.name === "get_receipts") {
+          const { original } = tools.get_receipts.parse(t.arguments);
+          if (roots.get(original) !== original) throw Error();
+          const messages = Array.from(receipts.values())
+            .filter((row) => roots.get(row.message_id) === original)
+            .map((row) => ({ ...row }));
+          return report({
+            original,
+            messages,
+            note: "配送済みはOrcaが受理したことを示します。画面表示や担当が読んだかは分かりません。未配送は配送記録がない場合も含みます。",
+          });
+        }
+        if (t.name === "post_message") {
+          const text = z.object({ text: z.string() }).safeParse(t.arguments);
+          const bytes = text.success ? Buffer.byteLength(text.data.text) : 0;
+          if (bytes > dotLimit)
+            return rejectPost(`本文${bytes}バイト、上限は${dotLimit}バイトです。`, {
+              bytes,
+              limit: dotLimit,
+            });
+          if (!dailySchemas.post_message.safeParse(t.arguments).success)
+            return rejectPost(
+              "投稿形式が不正です。必須項目、ID（1〜256文字）、空の本文、種類、予定時刻を確認してください。",
+            );
+          try {
+            const result = await send(t.arguments, false);
+            return report({
+              ...result,
+              original: roots.get(result.message_id) ?? null,
+              saved: true,
+              status: "duplicate" in result ? "duplicate" : "saved",
+            });
+          } catch (error) {
+            if (error instanceof Rejection) return rejectPost(error.message);
+            return {
+              ...report({
+                saved: null,
+                note: "保存結果を確認できません。再送せずget_receiptsで確認してください。",
+              }),
+              isError: true,
+            };
+          }
+        }
         if (t.name === "get_message") {
           const id = tools.get_message.parse(t.arguments).message_id;
           const lines = messages.get(id);

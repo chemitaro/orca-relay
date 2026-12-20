@@ -315,3 +315,44 @@ test("duplicate Dot posts use the stored original even after restart", async () 
     duplicate: true,
   });
 });
+
+test("Dot post receipts distinguish rejection, storage and duplicate across restart", async () => {
+  const { relay, sub, log } = setup("term_default");
+  await relay.call("events/subscribe", sub);
+  const original = (await relay.send({ ...input, reply_to: "term_owner" })).message_id;
+  const text = `${original}\n${"x".repeat(32767 - original.length)}`;
+  const submit = (body: string) =>
+    relay.call("tools/call", { ...post, arguments: { ...post.arguments, text: body } });
+  assert.partialDeepStrictEqual(await submit(`${text}あ`), {
+    isError: true,
+    structuredContent: { saved: false, bytes: 32771, limit: 32768 },
+  });
+  assert.equal(log.length, 1);
+  const result = await submit(text);
+  assert.partialDeepStrictEqual(result, { structuredContent: { original, saved: true } });
+  const message_id = (log[1] as { id: string }).id;
+  assert.partialDeepStrictEqual(await submit(text), {
+    structuredContent: { duplicate: true, message_id, original, saved: true },
+  });
+  await assert.rejects(relay.send({ ...input, text: "x".repeat(8193) }));
+  await relay.send(
+    { ...post.arguments, request_ref: "two", text: `${original}\nmail failure` },
+    false,
+  );
+  const restored = setup();
+  for (const entry of log) restored.relay.record(entry);
+  const receipt = await restored.relay.call("tools/call", {
+    name: "get_receipts",
+    arguments: { original },
+  });
+  assert.partialDeepStrictEqual(receipt, {
+    structuredContent: {
+      original,
+      messages: [
+        { message_id, saved: true, delivery: "delivered" },
+        { saved: true, delivery: "failed", reason: "Orca delivery failed" },
+      ],
+    },
+  });
+  assert.doesNotMatch(JSON.stringify(receipt), /term_owner|mail failure/);
+});
