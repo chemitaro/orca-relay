@@ -1,6 +1,7 @@
 import { z } from "zod";
 export const ref = z.string().min(1).max(256);
 const generation = z.int().positive();
+export const dotLimit = 32768;
 export const post = z.strictObject({
   context_ref: ref,
   client_msg_id: ref,
@@ -8,7 +9,7 @@ export const post = z.strictObject({
   text: z
     .string()
     .min(1)
-    .refine((x) => x.isWellFormed() && Buffer.byteLength(x) <= 8192),
+    .refine((x) => x.isWellFormed() && Buffer.byteLength(x) <= dotLimit),
   task_ref: ref.optional(),
   reply_ref: ref.optional(),
   scope_ref: ref.optional(),
@@ -19,6 +20,7 @@ export const post = z.strictObject({
 export type Post = z.infer<typeof post>;
 export const tools = {
   post_message: post,
+  get_receipts: z.strictObject({ original: ref }),
   get_message: z.strictObject({ message_id: ref }),
 };
 export const definitions = Object.entries(tools).map(([name, schema]) => ({
@@ -46,6 +48,9 @@ export const dailySchemas = {
 };
 export const dailyDefinitions = definitions.map((item) => ({
   ...item,
+  ...(item.name === "get_receipts"
+    ? { description: "元依頼Rをoriginalに指定し、Dotの各投稿の保存とOrca配送を確認します。" }
+    : {}),
   inputSchema: z.toJSONSchema(dailySchemas[item.name as keyof typeof dailySchemas], {
     io: "input",
   }),

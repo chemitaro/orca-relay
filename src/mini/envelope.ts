@@ -1,4 +1,4 @@
-import type { Post } from "./schema.ts";
+import { dotLimit, type Post } from "./schema.ts";
 
 const labels = {
   request: "依頼",
@@ -42,7 +42,7 @@ export function envelope(
   check(
     typeof body === "string" &&
       body.length &&
-      Buffer.byteLength(body) <= 8192 &&
+      Buffer.byteLength(body) <= (dot ? dotLimit : 8192) &&
       body.isWellFormed() &&
       !body.includes(message_id),
   );
@@ -77,5 +77,12 @@ export function envelope(
 }
 
 export function checkDisplaySize(lines: string[], recipient: "dot" | "orca") {
-  check(Buffer.byteLength(lines.join("\n")) <= (recipient === "dot" ? 65536 : 16384));
+  const bytes = Buffer.byteLength(lines.join("\n"));
+  const limit = recipient === "dot" ? 65536 : 36864;
+  if (bytes > limit) throw new DisplaySizeError(bytes, limit);
+}
+export class DisplaySizeError extends Error {
+  constructor(bytes: number, limit: number) {
+    super(`包み込みで${bytes}バイト、上限は${limit}バイトです。`);
+  }
 }
