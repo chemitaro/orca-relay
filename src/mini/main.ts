@@ -50,6 +50,10 @@ if (op === "send") {
     receiver.optional().parse(attach.default_reply_to),
   );
   if (existsSync(log)) separator = restore(log, relay.record);
+  setInterval(
+    () => void relay.checkStall().catch(() => console.error("Dot stall check failed")),
+    10000,
+  ).unref();
   for (const local of [true, false]) {
     const server = createServer(async (req, res) => {
       let id = null;

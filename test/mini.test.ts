@@ -327,10 +327,10 @@ test("Dot post receipts distinguish rejection, storage and duplicate across rest
     isError: true,
     structuredContent: { saved: false, bytes: 32771, limit: 32768 },
   });
-  assert.equal(log.length, 1);
+  assert.equal(log.length, 2);
   const result = await submit(text);
   assert.partialDeepStrictEqual(result, { structuredContent: { original, saved: true } });
-  const message_id = (log[1] as { id: string }).id;
+  const message_id = (log[2] as { id: string }).id;
   assert.partialDeepStrictEqual(await submit(text), {
     structuredContent: { duplicate: true, message_id, original, saved: true },
   });
@@ -355,4 +355,32 @@ test("Dot post receipts distinguish rejection, storage and duplicate across rest
     },
   });
   assert.doesNotMatch(JSON.stringify(receipt), /term_owner|mail failure/);
+});
+
+test("webhook stalls aggregate once across restart until a matching Dot post", async () => {
+  const { relay, sub, log, calls } = setup();
+  await relay.call("events/subscribe", sub);
+  const first = (await relay.send(input)).message_id;
+  const second = (await relay.send({ ...input, client_msg_id: "b" })).message_id;
+  const times = log.flatMap((e) => ("webhookAt" in e ? [e.webhookAt] : []));
+  assert.equal(times.length, 2);
+  await relay.checkStall(times[0] + 299999);
+  assert.equal(calls.length, 0);
+  await relay.checkStall(times[1] + 300000);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], "bot:CTO");
+  assert.ok(calls[0][2].includes(first) && calls[0][2].includes(second));
+  const next = setup();
+  for (const e of log) next.relay.record(e);
+  await next.relay.call("events/subscribe", next.sub);
+  await next.relay.send(post.arguments, false);
+  await next.relay.checkStall(Infinity);
+  assert.equal(next.calls.length, 0);
+  await next.relay.send({ ...post.arguments, request_ref: "back", text: second }, false);
+  await next.relay.checkStall(Infinity);
+  assert.equal(next.calls.length, 0);
+  await next.relay.send({ ...input, kind: "message", client_msg_id: "c", text: `${second}\n追加` });
+  await next.relay.checkStall(Infinity);
+  assert.equal(next.calls.length, 1);
+  assert.ok(next.calls[0][2].includes(second));
 });

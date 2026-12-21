@@ -37,7 +37,9 @@ export type Entry =
       path?: "orchestration";
       error?: string;
     }
-  | { failed: string };
+  | { failed: string }
+  | { id: string; original: string; webhookAt: number; answered: boolean }
+  | { id: string; stallAt: number; overdue: string[] };
 export const receiver = z.union([
   z.string().regex(/^bot:[^\s\p{Cc}](?:[^\p{Cc}\p{Zl}\p{Zp}]*[^\s\p{Cc}])?$/u),
   z.string().regex(/^term_[a-zA-Z0-9_-]+$/),
@@ -82,7 +84,21 @@ export function mini(
     string,
     { message_id: string; saved: true; delivery: string; reason?: string }
   >();
+  const pending = new Map<string, number>();
+  const lastDot = new Map<string, string>();
+  let stalled = false;
   function record(entry: Entry) {
+    if ("webhookAt" in entry && !entry.answered && !pending.has(entry.original))
+      pending.set(entry.original, entry.webhookAt);
+    if ("stallAt" in entry) stalled = true;
+    if ("key" in entry && !entry.local && entry.original) {
+      lastDot.set(entry.original, entry.id);
+      if (pending.delete(entry.original) && stalled) {
+        // A reply ends this incident. Do not alert again for its old backlog.
+        pending.clear();
+        stalled = false;
+      }
+    }
     if ("status" in entry && !entry.status.startsWith("notice_")) {
       const row = receipts.get(entry.id);
       if (row) {
@@ -170,6 +186,22 @@ export function mini(
     log({ ...target, status: notice ? "notice_delivered" : "delivered" });
     return true;
   }
+  async function checkStall(now = Date.now()) {
+    if (stalled) return;
+    const overdue = Array.from(pending)
+      .filter(([, at]) => now - at >= 300000)
+      .map(([r]) => r);
+    if (!overdue.length) return;
+    const id = token();
+    log({ id, stallAt: now, overdue });
+    await mail(
+      id,
+      "bot:CTO",
+      "Dot｜5分以上応答なし",
+      `webhook受理後、Dotから5分以上投稿がない依頼が${overdue.length}件あります。受信設定を確認してください。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}`,
+      true,
+    );
+  }
   class Rejection extends Error {}
   async function send(raw: unknown, local = true) {
     const p = local ? outgoing.parse(raw) : dailySchemas.post_message.parse(raw);
@@ -238,12 +270,15 @@ export function mini(
       }
       return { message_id: id };
     }
+    if (!original || !active) throw Error();
+    const before = lastDot.get(original);
     try {
-      if (active) await notify(active, undefined, id);
+      await notify(active, undefined, id);
     } catch {
       log({ failed: id });
       throw Error();
     }
+    log({ id, original, webhookAt: Date.now(), answered: lastDot.get(original) !== before });
     return { message_id: id };
   }
   async function call(method: string, params: unknown) {
@@ -352,5 +387,6 @@ export function mini(
     call,
     send,
     record,
+    checkStall,
   };
 }
