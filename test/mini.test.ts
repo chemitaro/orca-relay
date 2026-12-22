@@ -521,3 +521,101 @@ test("verification keeps status when the response body breaks", async () => {
   );
   assert.deepEqual(await readResponse(stream, true), { status: 502, body: Buffer.alloc(0) });
 });
+
+async function pending(relay: ReturnType<typeof mini>, context_ref = "demo") {
+  const result = await relay.call("tools/call", {
+    name: "list_pending",
+    arguments: { context_ref },
+  });
+  return (
+    result as {
+      structuredContent: {
+        requests: {
+          original: string;
+          posted: boolean;
+          supplementIds: string[];
+          answerIds: string[];
+          lastSupplementAt: number | null;
+          webhookAt: number;
+        }[];
+        more: boolean;
+      };
+    }
+  ).structuredContent;
+}
+
+test("list_pending preserves progress, follow-ups and post-final supplements across restart", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  await assert.rejects(pending(relay, "other"));
+  const original = (await relay.send(input)).message_id;
+  await relay.checkStall(Infinity);
+  const question = (
+    await relay.send({ ...post.arguments, kind: "question", text: original }, false)
+  ).message_id;
+  const answer = (
+    await relay.send({ ...input, client_msg_id: "b", kind: "answer", text: `${question}\nanswer` })
+  ).message_id;
+  const supplement = (
+    await relay.send({
+      ...input,
+      client_msg_id: "c",
+      kind: "message",
+      text: `${original}\nsupplement`,
+    })
+  ).message_id;
+  const list = await pending(relay);
+  assert.partialDeepStrictEqual(list, {
+    requests: [{ original, posted: true, answerIds: [answer], supplementIds: [supplement] }],
+    more: false,
+  });
+  assert(list.requests[0].lastSupplementAt);
+  assert(!JSON.stringify(list).includes(input.text));
+  await relay.send({ ...post.arguments, request_ref: "final", text: original }, false);
+  assert.equal((await pending(relay)).requests.length, 0);
+  const extra = (
+    await relay.send({ ...input, client_msg_id: "d", kind: "message", text: `${original}\nextra` })
+  ).message_id;
+  const restored = setup().relay;
+  for (const entry of log) restored.record(entry);
+  assert.deepEqual((await pending(restored)).requests[0].supplementIds, [extra]);
+  await restored.send(
+    { ...post.arguments, kind: "progress", request_ref: "seen", text: original },
+    false,
+  );
+  assert.equal((await pending(restored)).requests.length, 0);
+});
+
+test("list_pending caps oldest accepted requests and skips cancelled and expired ones", async () => {
+  const { relay } = setup();
+  const now = Date.now();
+  for (let i = 52; i >= 0; i--) {
+    const id = String(i);
+    relay.record({
+      id,
+      original: id,
+      webhookAt: i === 0 ? now - 90000000 : now - 100000 + i,
+      answered: false,
+    });
+  }
+  relay.record({ cancel: "1" });
+  const list = await pending(relay);
+  assert.equal(list.more, true);
+  assert.equal(list.requests.length, 50);
+  assert.equal(list.requests[0].original, "2");
+  assert.equal(list.requests[0].posted, false);
+  assert.equal(list.requests[49].original, "51");
+});
+
+test("list_pending is advertised read-only and requires context", async () => {
+  const { relay } = setup();
+  const result = (await relay.call("tools/list", {})) as { tools: { name: string }[] };
+  assert.partialDeepStrictEqual(
+    result.tools.find((t) => t.name === "list_pending"),
+    {
+      annotations: { readOnlyHint: true },
+      inputSchema: { required: ["context_ref"] },
+    },
+  );
+  await assert.rejects(relay.call("tools/call", { name: "list_pending", arguments: {} }));
+});

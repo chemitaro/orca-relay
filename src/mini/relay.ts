@@ -3,6 +3,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { z } from "zod";
 import { deliveryErrorText } from "./delivery.ts";
 import { DisplaySizeError, envelope } from "./envelope.ts";
+import { pendingIndex } from "./pending.ts";
 export function equal(a: string, b: string) {
   const x = Buffer.from(a),
     y = Buffer.from(b);
@@ -21,6 +22,10 @@ export function authorized(local: boolean, h: IncomingHttpHeaders, key: string) 
 }
 type Subscription = { id: string; url: string; secret: string };
 export type Entry =
+  | { cancel: string }
+  | { cancelled: string }
+  | { type: "cancel"; original?: string; id?: string }
+  | { status: "cancelled" | "canceled" | "cancel"; id: string; original?: string }
   | {
       key: string;
       id: string;
@@ -122,7 +127,10 @@ export function mini(
   let notifications: number[] = [];
   let lastPost: number | undefined;
   let postedSinceNotice = false;
+  const discovery = pendingIndex();
   function record(entry: Entry) {
+    discovery.record(entry);
+    if ("status" in entry && ["cancel", "cancelled", "canceled"].includes(entry.status)) return;
     const sentAt =
       "webhookAt" in entry ? entry.webhookAt : "failedAt" in entry ? entry.failedAt : undefined;
     if (sentAt !== undefined && sentAt >= startup - 3600000) notifications.push(sentAt);
@@ -442,6 +450,11 @@ export function mini(
         };
       case "tools/call": {
         const t = z.object({ name: z.string(), arguments: z.unknown() }).parse(params);
+        if (t.name === "list_pending") {
+          const { context_ref } = tools.list_pending.parse(t.arguments);
+          if (context_ref !== context) throw Error();
+          return report(discovery.list(Date.now()));
+        }
         if (t.name === "get_receipts") {
           const { original } = tools.get_receipts.parse(t.arguments);
           if (roots.get(original) !== original) throw Error();
