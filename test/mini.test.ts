@@ -5,7 +5,7 @@ import { command } from "../src/mini/delivery.ts";
 import { authorized, type Entry, mini, receiver } from "../src/mini/relay.ts";
 import { name, sign } from "../src/mini/webhook.ts";
 
-function setup(fallback?: string) {
+function setup(fallback?: string, status = 200) {
   const secret = `whsec_${randomBytes(32).toString("base64")}`;
   const sub = {
     name,
@@ -36,7 +36,11 @@ function setup(fallback?: string) {
           sign(secret, headers["webhook-id"], Number(headers["webhook-timestamp"]), body),
         );
         const data = JSON.parse(body.toString());
-        if (data.data) ids.push(data.data.message_id);
+        if (data.data) {
+          ids.push(data.data.message_id);
+          if (!status) throw Error(sub.delivery.url);
+          return { status, body: Buffer.alloc(0) };
+        }
         return { status: 200, body: Buffer.from(JSON.stringify({ challenge: data.challenge })) };
       },
     },
@@ -327,10 +331,10 @@ test("Dot post receipts distinguish rejection, storage and duplicate across rest
     isError: true,
     structuredContent: { saved: false, bytes: 32771, limit: 32768 },
   });
-  assert.equal(log.length, 2);
+  assert.equal(log.length, 3);
   const result = await submit(text);
   assert.partialDeepStrictEqual(result, { structuredContent: { original, saved: true } });
-  const message_id = (log[2] as { id: string }).id;
+  const message_id = (log[3] as { id: string }).id;
   assert.partialDeepStrictEqual(await submit(text), {
     structuredContent: { duplicate: true, message_id, original, saved: true },
   });
@@ -383,4 +387,58 @@ test("webhook stalls aggregate once across restart until a matching Dot post", a
   await next.relay.checkStall(Infinity);
   assert.equal(next.calls.length, 1);
   assert.ok(next.calls[0][2].includes(second));
+});
+
+test("notification evidence excludes raw diagnostics", async () => {
+  for (const status of [202, 503, 0]) {
+    const { relay, sub, log, ids } = setup(undefined, status);
+    await relay.call("events/subscribe", sub);
+    if (status === 202) await relay.send(input);
+    else await assert.rejects(relay.send(input));
+    assert.partialDeepStrictEqual(
+      log.at(-1),
+      status === 202
+        ? { httpStatus: status }
+        : { failed: ids[0], ...(status ? { httpStatus: status } : { errorClass: "Error" }) },
+    );
+    assert(!JSON.stringify(log).includes(sub.delivery.url));
+    assert(!JSON.stringify(log).includes(sub.delivery.secret));
+  }
+});
+
+test("subscription changes and removal", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  await relay.call("events/subscribe", sub);
+  const url = new URL("other", sub.delivery.url).href;
+  await relay.call("events/subscribe", { ...sub, delivery: { ...sub.delivery, url } });
+  await relay.call("events/unsubscribe", { ...sub, delivery: { mode: "webhook", url } });
+  const rows = log.filter((e) => "subscriptionAt" in e);
+  assert.deepEqual(
+    rows.map((e) => [e.subscription, e.idChanged, e.urlChanged, e.secretChanged]),
+    [
+      ["subscribe", true, true, true],
+      ["renew", false, false, false],
+      ["subscribe", true, true, false],
+      ["unsubscribe", true, true, true],
+    ],
+  );
+  assert.equal(rows[0].subscriptionId, rows[1].subscriptionId);
+  assert.notEqual(rows[1].subscriptionId, rows[2].subscriptionId);
+  assert.equal(rows[2].subscriptionId, rows[3].subscriptionId);
+});
+
+test("restart preserves reminder interval and already reported roots", async () => {
+  const { relay, calls } = setup();
+  relay.record({ id: "a", original: "a", webhookAt: 0, answered: false });
+  relay.record({ id: "notice", stallAt: 300000, overdue: ["a"] });
+  relay.record({ id: "b", original: "b", webhookAt: 301000, answered: false });
+  await relay.checkStall(2099999);
+  assert.equal(calls.length, 0);
+  await relay.checkStall(2100000);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][2], /再登録/);
+  assert.deepEqual(calls[0][2].split("\n").slice(1), ["b"]);
+  await relay.checkStall(3900000);
+  assert.equal(calls.length, 1);
 });

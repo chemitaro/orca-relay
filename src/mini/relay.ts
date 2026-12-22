@@ -37,8 +37,29 @@ export type Entry =
       path?: "orchestration";
       error?: string;
     }
-  | { failed: string }
-  | { id: string; original: string; webhookAt: number; answered: boolean }
+  | {
+      failed: string;
+      failedAt?: number;
+      httpStatus?: number;
+      errorClass?: string;
+      subscriptionId?: string;
+    }
+  | {
+      subscription: "subscribe" | "renew" | "unsubscribe";
+      subscriptionAt: number;
+      subscriptionId: string;
+      idChanged: boolean;
+      urlChanged: boolean;
+      secretChanged: boolean;
+    }
+  | {
+      id: string;
+      original: string;
+      webhookAt: number;
+      httpStatus?: number;
+      subscriptionId?: string;
+      answered: boolean;
+    }
   | { id: string; stallAt: number; overdue: string[] };
 export const receiver = z.union([
   z.string().regex(/^bot:[^\s\p{Cc}](?:[^\p{Cc}\p{Zl}\p{Zp}]*[^\s\p{Cc}])?$/u),
@@ -86,17 +107,22 @@ export function mini(
   >();
   const pending = new Map<string, number>();
   const lastDot = new Map<string, string>();
-  let stalled = false;
+  let lastNotice: number | undefined;
+  const reported = new Set<string>();
   function record(entry: Entry) {
     if ("webhookAt" in entry && !entry.answered && !pending.has(entry.original))
       pending.set(entry.original, entry.webhookAt);
-    if ("stallAt" in entry) stalled = true;
+    if ("stallAt" in entry) {
+      lastNotice = entry.stallAt;
+      for (const root of entry.overdue) reported.add(root);
+    }
     if ("key" in entry && !entry.local && entry.original) {
       lastDot.set(entry.original, entry.id);
-      if (pending.delete(entry.original) && stalled) {
+      if (pending.delete(entry.original) && lastNotice !== undefined) {
         // A reply ends this incident. Do not alert again for its old backlog.
         pending.clear();
-        stalled = false;
+        reported.clear();
+        lastNotice = undefined;
       }
     }
     if ("status" in entry && !entry.status.startsWith("notice_")) {
@@ -164,12 +190,14 @@ export function mini(
       },
       AbortSignal.timeout(10000),
     );
+    if (!challenge) return res.status;
     if (
       res.status < 200 ||
       res.status >= 300 ||
       (challenge && JSON.parse(res.body.toString()).challenge !== challenge)
     )
       throw Error();
+    return res.status;
   }
   async function mail(id: string, to: string, subject: string, text: string, notice = false) {
     const target = { id, to, path: "orchestration" as const };
@@ -187,9 +215,9 @@ export function mini(
     return true;
   }
   async function checkStall(now = Date.now()) {
-    if (stalled) return;
+    if (lastNotice !== undefined && now - lastNotice < 1800000) return;
     const overdue = Array.from(pending)
-      .filter(([, at]) => now - at >= 300000)
+      .filter(([root, at]) => !reported.has(root) && now - at >= 300000)
       .map(([r]) => r);
     if (!overdue.length) return;
     const id = token();
@@ -198,7 +226,7 @@ export function mini(
       id,
       "bot:CTO",
       "Dot｜5分以上応答なし",
-      `webhook受理後、Dotから5分以上投稿がない依頼が${overdue.length}件あります。受信設定を確認してください。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}`,
+      `通知は受理されていますが、Dotから5分以上投稿がない未報告の依頼が${overdue.length}件あります。以前はDot側で購読を解除し、再登録すると復旧しました。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}`,
       true,
     );
   }
@@ -272,14 +300,46 @@ export function mini(
     }
     if (!original || !active) throw Error();
     const before = lastDot.get(original);
+    const subscriptionId = active.id;
+    let httpStatus: number;
     try {
-      await notify(active, undefined, id);
-    } catch {
-      log({ failed: id });
+      httpStatus = await notify(active, undefined, id);
+    } catch (error) {
+      const errorClass =
+        error instanceof Error && ["AbortError", "TimeoutError", "TypeError"].includes(error.name)
+          ? error.name
+          : "Error";
+      log({ failed: id, failedAt: Date.now(), subscriptionId, errorClass });
       throw Error();
     }
-    log({ id, original, webhookAt: Date.now(), answered: lastDot.get(original) !== before });
+    if (httpStatus < 200 || httpStatus >= 300) {
+      log({ failed: id, failedAt: Date.now(), subscriptionId, httpStatus });
+      throw Error();
+    }
+    log({
+      id,
+      original,
+      subscriptionId,
+      httpStatus,
+      webhookAt: Date.now(),
+      answered: lastDot.get(original) !== before,
+    });
     return { message_id: id };
+  }
+  function changeSubscription(next?: Subscription) {
+    const previous = active;
+    const subscriptionId = next?.id ?? previous?.id;
+    if (!subscriptionId) throw Error();
+    save(next);
+    active = next;
+    log({
+      subscription: !next ? "unsubscribe" : previous?.id === next.id ? "renew" : "subscribe",
+      subscriptionAt: Date.now(),
+      subscriptionId,
+      idChanged: previous?.id !== next?.id,
+      urlChanged: previous?.url !== next?.url,
+      secretChanged: previous?.secret !== next?.secret,
+    });
   }
   async function call(method: string, params: unknown) {
     switch (method) {
@@ -298,8 +358,7 @@ export function mini(
       case "events/unsubscribe": {
         const p = remove.parse(params);
         if (p.arguments.context_ref !== context || p.delivery.url !== active?.url) throw Error();
-        save();
-        active = undefined;
+        changeSubscription();
         return {};
       }
       case "events/subscribe": {
@@ -315,8 +374,7 @@ export function mini(
           throw Error();
         const s = { id: active?.url === url ? active.id : token(), secret, url };
         await notify(s, token());
-        save(s);
-        active = s;
+        changeSubscription(s);
         return {
           id: s.id,
           refreshBefore: new Date(Date.now() + Math.min(p.ttlMs ?? 3600000, 3600000)).toISOString(),
