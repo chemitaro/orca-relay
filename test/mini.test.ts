@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import test from "node:test";
 import { command } from "../src/mini/delivery.ts";
 import { authorized, type Entry, mini, receiver } from "../src/mini/relay.ts";
-import { name, sign } from "../src/mini/webhook.ts";
+import { name, readResponse, sign } from "../src/mini/webhook.ts";
 
-function setup(fallback?: string) {
+function setup(fallback?: string, status = 200, verification = 200) {
   const secret = `whsec_${randomBytes(32).toString("base64")}`;
   const sub = {
     name,
@@ -36,8 +37,16 @@ function setup(fallback?: string) {
           sign(secret, headers["webhook-id"], Number(headers["webhook-timestamp"]), body),
         );
         const data = JSON.parse(body.toString());
-        if (data.data) ids.push(data.data.message_id);
-        return { status: 200, body: Buffer.from(JSON.stringify({ challenge: data.challenge })) };
+        if (data.data) {
+          ids.push(data.data.message_id);
+          if (!status) throw Error(sub.delivery.url);
+          return { status, body: Buffer.alloc(0) };
+        }
+        if (!verification) throw Error(sub.delivery.secret);
+        return {
+          status: verification,
+          body: Buffer.from(JSON.stringify({ challenge: data.challenge })),
+        };
       },
     },
     undefined,
@@ -327,10 +336,10 @@ test("Dot post receipts distinguish rejection, storage and duplicate across rest
     isError: true,
     structuredContent: { saved: false, bytes: 32771, limit: 32768 },
   });
-  assert.equal(log.length, 2);
+  assert.equal(log.length, 3);
   const result = await submit(text);
   assert.partialDeepStrictEqual(result, { structuredContent: { original, saved: true } });
-  const message_id = (log[2] as { id: string }).id;
+  const message_id = (log[3] as { id: string }).id;
   assert.partialDeepStrictEqual(await submit(text), {
     structuredContent: { duplicate: true, message_id, original, saved: true },
   });
@@ -383,4 +392,230 @@ test("webhook stalls aggregate once across restart until a matching Dot post", a
   await next.relay.checkStall(Infinity);
   assert.equal(next.calls.length, 1);
   assert.ok(next.calls[0][2].includes(second));
+  const restarted = setup();
+  for (const entry of [...log, ...next.log]) restarted.relay.record(entry);
+  await restarted.relay.checkStall(Infinity);
+  assert.equal(restarted.calls.length, 0);
+});
+
+test("notification evidence excludes raw diagnostics", async () => {
+  for (const status of [202, 503, 0]) {
+    const { relay, sub, log, ids } = setup(undefined, status);
+    await relay.call("events/subscribe", sub);
+    if (status === 202) await relay.send(input);
+    else await assert.rejects(relay.send(input));
+    assert.partialDeepStrictEqual(
+      log.at(-1),
+      status === 202
+        ? { httpStatus: status }
+        : { failed: ids[0], ...(status ? { httpStatus: status } : { errorClass: "Error" }) },
+    );
+    assert(!JSON.stringify(log).includes(sub.delivery.url));
+    assert(!JSON.stringify(log).includes(sub.delivery.secret));
+  }
+});
+
+test("subscription changes and removal", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  await relay.call("events/subscribe", sub);
+  const url = new URL("other", sub.delivery.url).href;
+  await relay.call("events/subscribe", { ...sub, delivery: { ...sub.delivery, url } });
+  await relay.call("events/unsubscribe", { ...sub, delivery: { mode: "webhook", url } });
+  const rows = log.filter((e) => "subscriptionAt" in e);
+  assert.deepEqual(
+    rows.map((e) => [e.subscription, e.idChanged, e.urlChanged, e.secretChanged]),
+    [
+      ["subscribe", true, true, true],
+      ["renew", false, false, false],
+      ["subscribe", true, true, false],
+      ["unsubscribe", true, true, true],
+    ],
+  );
+  assert.equal(rows[0].subscriptionId, rows[1].subscriptionId);
+  assert.notEqual(rows[1].subscriptionId, rows[2].subscriptionId);
+  assert.equal(rows[2].subscriptionId, rows[3].subscriptionId);
+});
+
+test("restart preserves reminder interval and already reported roots", async () => {
+  const { relay, calls } = setup();
+  const start = Date.now();
+  relay.record({ id: "a", original: "a", webhookAt: start, answered: false });
+  relay.record({ id: "notice", stallAt: start + 300000, overdue: ["a"] });
+  relay.record({ id: "b", original: "b", webhookAt: start + 301000, answered: false });
+  await relay.checkStall(start + 2099999);
+  assert.equal(calls.length, 0);
+  await relay.checkStall(start + 2100000);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][2], /再登録/);
+  assert.deepEqual(calls[0][2].split("\n").slice(1), ["b"]);
+  await relay.checkStall(start + 3900000);
+  assert.equal(calls.length, 1);
+});
+
+test("requested lease and verification failures", async () => {
+  const { relay, sub, log } = setup();
+  for (const ttlMs of [undefined, 7200000]) {
+    const result = (await relay.call("events/subscribe", { ...sub, ttlMs })) as {
+      refreshBefore: string;
+    };
+    assert.partialDeepStrictEqual(log.at(-1), {
+      ttlMs: ttlMs ?? null,
+      refreshBefore: Date.parse(result.refreshBefore),
+    });
+  }
+  for (const status of [403, 0]) {
+    const bad = setup(undefined, 200, status);
+    await assert.rejects(bad.relay.call("events/subscribe", bad.sub));
+    assert.partialDeepStrictEqual(bad.log[0], {
+      urlMatches: false,
+      ...(status ? { httpStatus: status } : { errorClass: "Error" }),
+    });
+    assert(!JSON.stringify(bad.log).includes(bad.sub.delivery.secret));
+  }
+});
+
+test("a post leaves other overdue requests and lifts the cooldown", async () => {
+  const { relay, calls, log, sub } = setup();
+  await relay.call("events/subscribe", sub);
+  const a = (await relay.send(input)).message_id;
+  const now = Date.now();
+  await relay.checkStall(now + 300000);
+  assert.match(calls[0][2], /60分.*1件.*unknown/);
+  const b = (await relay.send({ ...input, client_msg_id: "b" })).message_id;
+  await relay.send({ ...post.arguments, text: a }, false);
+  const reply = log.find((e) => "key" in e && !e.local);
+  assert(reply && "dotAt" in reply && reply.dotAt);
+  await relay.checkStall(Date.now() + 300000);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1][2], /未回答/);
+  assert(calls[1][2].includes(new Date(reply.dotAt).toISOString()));
+  assert.deepEqual(calls[1][2].split("\n").slice(1), [b]);
+});
+
+test("restore groups recent backlog once and ignores stale requests", async () => {
+  const { relay, calls } = setup();
+  const now = Date.now();
+  for (const [id, age] of [
+    ["old", 90000000],
+    ["a", 4000000],
+    ["b", 600000],
+  ] as const)
+    relay.record({ id, original: id, webhookAt: now - age, answered: false });
+  relay.record({ key: "post", id: "p", local: false, lines: [] });
+  await relay.checkStall(now);
+  await relay.checkStall(now + 1800000);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][2], /60分.*1件.*unknown/);
+  assert.deepEqual(calls[0][2].split("\n").slice(1), ["a", "b"]);
+});
+
+test("verification keeps status when the response body breaks", async () => {
+  const stream = Object.assign(
+    new Readable({
+      read() {
+        this.destroy(Error());
+      },
+    }),
+    { statusCode: 502 },
+  );
+  assert.deepEqual(await readResponse(stream, true), { status: 502, body: Buffer.alloc(0) });
+});
+
+async function pending(relay: ReturnType<typeof mini>, context_ref = "demo") {
+  const result = await relay.call("tools/call", {
+    name: "list_pending",
+    arguments: { context_ref },
+  });
+  return (
+    result as {
+      structuredContent: {
+        requests: {
+          original: string;
+          posted: boolean;
+          supplementIds: string[];
+          answerIds: string[];
+          lastSupplementAt: number | null;
+          webhookAt: number;
+        }[];
+        more: boolean;
+      };
+    }
+  ).structuredContent;
+}
+
+test("list_pending preserves progress, follow-ups and post-final supplements across restart", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  await assert.rejects(pending(relay, "other"));
+  const original = (await relay.send(input)).message_id;
+  await relay.checkStall(Infinity);
+  const question = (
+    await relay.send({ ...post.arguments, kind: "question", text: original }, false)
+  ).message_id;
+  const answer = (
+    await relay.send({ ...input, client_msg_id: "b", kind: "answer", text: `${question}\nanswer` })
+  ).message_id;
+  const supplement = (
+    await relay.send({
+      ...input,
+      client_msg_id: "c",
+      kind: "message",
+      text: `${original}\nsupplement`,
+    })
+  ).message_id;
+  const list = await pending(relay);
+  assert.partialDeepStrictEqual(list, {
+    requests: [{ original, posted: true, answerIds: [answer], supplementIds: [supplement] }],
+    more: false,
+  });
+  assert(list.requests[0].lastSupplementAt);
+  assert(!JSON.stringify(list).includes(input.text));
+  await relay.send({ ...post.arguments, request_ref: "final", text: original }, false);
+  assert.equal((await pending(relay)).requests.length, 0);
+  const extra = (
+    await relay.send({ ...input, client_msg_id: "d", kind: "message", text: `${original}\nextra` })
+  ).message_id;
+  const restored = setup().relay;
+  for (const entry of log) restored.record(entry);
+  assert.deepEqual((await pending(restored)).requests[0].supplementIds, [extra]);
+  await restored.send(
+    { ...post.arguments, kind: "progress", request_ref: "seen", text: original },
+    false,
+  );
+  assert.equal((await pending(restored)).requests.length, 0);
+});
+
+test("list_pending caps oldest accepted requests and skips cancelled and expired ones", async () => {
+  const { relay } = setup();
+  const now = Date.now();
+  for (let i = 52; i >= 0; i--) {
+    const id = String(i);
+    relay.record({
+      id,
+      original: id,
+      webhookAt: i === 0 ? now - 90000000 : now - 100000 + i,
+      answered: false,
+    });
+  }
+  relay.record({ cancel: "1" });
+  const list = await pending(relay);
+  assert.equal(list.more, true);
+  assert.equal(list.requests.length, 50);
+  assert.equal(list.requests[0].original, "2");
+  assert.equal(list.requests[0].posted, false);
+  assert.equal(list.requests[49].original, "51");
+});
+
+test("list_pending is advertised read-only and requires context", async () => {
+  const { relay } = setup();
+  const result = (await relay.call("tools/list", {})) as { tools: { name: string }[] };
+  assert.partialDeepStrictEqual(
+    result.tools.find((t) => t.name === "list_pending"),
+    {
+      annotations: { readOnlyHint: true },
+      inputSchema: { required: ["context_ref"] },
+    },
+  );
+  await assert.rejects(relay.call("tools/call", { name: "list_pending", arguments: {} }));
 });

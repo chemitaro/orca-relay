@@ -20,6 +20,11 @@ export const post = z.strictObject({
 export type Post = z.infer<typeof post>;
 export const tools = {
   post_message: post,
+  list_pending: z
+    .strictObject({ context_ref: ref })
+    .describe(
+      "過去24時間の未完了依頼と追加発言のIDを古い順に最大50件返します。本文はget_messageで取得してください。",
+    ),
   get_receipts: z.strictObject({ original: ref }),
   get_message: z.strictObject({ message_id: ref }),
 };

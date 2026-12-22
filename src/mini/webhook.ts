@@ -101,7 +101,7 @@ export function readResponse(
   res: import("node:stream").Readable & { statusCode?: number },
   verification = false,
 ) {
-  return new Promise<{ status: number; body: Buffer }>((resolve, reject) => {
+  return new Promise<{ status: number; body: Buffer }>((resolve) => {
     if (!verification || res.statusCode === 410 || res.statusCode === 413) {
       res.on("error", () => {});
       res.destroy();
@@ -111,7 +111,8 @@ export function readResponse(
     const chunks: Buffer[] = [];
     let size = 0;
     res
-      .on("error", reject)
+      // Headers arrived, but an incomplete body cannot verify a challenge.
+      .on("error", () => resolve({ status: res.statusCode ?? 0, body: Buffer.alloc(0) }))
       .on("data", (b: Buffer) => {
         size += b.length;
         if (size > 4096) res.destroy(Error("oversize"));
