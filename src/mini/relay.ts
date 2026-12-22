@@ -26,6 +26,7 @@ export type Entry =
       id: string;
       lines: string[];
       local: boolean;
+      dotAt?: number;
       original?: string;
       reference?: string;
       reply_to?: string;
@@ -45,6 +46,14 @@ export type Entry =
       subscriptionId?: string;
     }
   | {
+      verificationFailedAt: number;
+      urlMatches: boolean;
+      httpStatus?: number;
+      errorClass?: string;
+    }
+  | {
+      ttlMs?: number | null;
+      refreshBefore?: number | null;
       subscription: "subscribe" | "renew" | "unsubscribe";
       subscriptionAt: number;
       subscriptionId: string;
@@ -109,21 +118,38 @@ export function mini(
   const lastDot = new Map<string, string>();
   let lastNotice: number | undefined;
   const reported = new Set<string>();
+  const startup = Date.now();
+  let notifications: number[] = [];
+  let lastPost: number | undefined;
+  let postedSinceNotice = false;
   function record(entry: Entry) {
-    if ("webhookAt" in entry && !entry.answered && !pending.has(entry.original))
+    const sentAt =
+      "webhookAt" in entry ? entry.webhookAt : "failedAt" in entry ? entry.failedAt : undefined;
+    if (sentAt !== undefined && sentAt >= startup - 3600000) notifications.push(sentAt);
+    if (
+      "webhookAt" in entry &&
+      entry.webhookAt >= startup - 86400000 &&
+      !entry.answered &&
+      !reported.has(entry.original) &&
+      !pending.has(entry.original)
+    )
       pending.set(entry.original, entry.webhookAt);
     if ("stallAt" in entry) {
       lastNotice = entry.stallAt;
-      for (const root of entry.overdue) reported.add(root);
-    }
-    if ("key" in entry && !entry.local && entry.original) {
-      lastDot.set(entry.original, entry.id);
-      if (pending.delete(entry.original) && lastNotice !== undefined) {
-        // A reply ends this incident. Do not alert again for its old backlog.
-        pending.clear();
-        reported.clear();
-        lastNotice = undefined;
+      postedSinceNotice = false;
+      for (const root of entry.overdue) {
+        pending.delete(root);
+        reported.add(root);
       }
+    }
+    if ("key" in entry && !entry.local) {
+      lastPost = entry.dotAt;
+      if (entry.original) {
+        lastDot.set(entry.original, entry.id);
+        pending.delete(entry.original);
+        reported.delete(entry.original);
+      }
+      postedSinceNotice = lastNotice !== undefined || pending.size > 0;
     }
     if ("status" in entry && !entry.status.startsWith("notice_")) {
       const row = receipts.get(entry.id);
@@ -190,14 +216,13 @@ export function mini(
       },
       AbortSignal.timeout(10000),
     );
-    if (!challenge) return res.status;
-    if (
-      res.status < 200 ||
-      res.status >= 300 ||
-      (challenge && JSON.parse(res.body.toString()).challenge !== challenge)
-    )
-      throw Error();
-    return res.status;
+    return res;
+  }
+  function errorClass(error: unknown) {
+    return error instanceof Error &&
+      ["AbortError", "TimeoutError", "TypeError"].includes(error.name)
+      ? error.name
+      : "Error";
   }
   async function mail(id: string, to: string, subject: string, text: string, notice = false) {
     const target = { id, to, path: "orchestration" as const };
@@ -215,18 +240,25 @@ export function mini(
     return true;
   }
   async function checkStall(now = Date.now()) {
-    if (lastNotice !== undefined && now - lastNotice < 1800000) return;
+    if (!postedSinceNotice && lastNotice !== undefined && now - lastNotice < 1800000) return;
     const overdue = Array.from(pending)
-      .filter(([root, at]) => !reported.has(root) && now - at >= 300000)
+      .filter(([, at]) => now - at >= 300000)
       .map(([r]) => r);
     if (!overdue.length) return;
     const id = token();
+    const leftovers = postedSinceNotice;
+    notifications = notifications.filter((at) => at > now - 3600000);
+    const count = notifications.filter((at) => at <= now).length;
+    const latest = lastPost === undefined ? "unknown" : new Date(lastPost).toISOString();
+    const reason = leftovers
+      ? "Dotの投稿後も未回答の依頼が残っています。"
+      : "通知は受理されていますが、Dotから投稿がありません。以前はDot側で購読を解除し、再登録すると復旧しました。";
     log({ id, stallAt: now, overdue });
     await mail(
       id,
       "bot:CTO",
-      "Dot｜5分以上応答なし",
-      `通知は受理されていますが、Dotから5分以上投稿がない未報告の依頼が${overdue.length}件あります。以前はDot側で購読を解除し、再登録すると復旧しました。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}`,
+      leftovers ? "Dot｜未回答の依頼" : "Dot｜5分以上応答なし",
+      `${reason}5分以上待機中の未報告分は${overdue.length}件です。直近60分の通知は${count}件、Dotの最終投稿は${latest}です。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}`,
       true,
     );
   }
@@ -275,6 +307,7 @@ export function mini(
       lines,
       reference,
       local,
+      dotAt: local ? undefined : Date.now(),
       original,
       reply_to: "reply_to" in p && p.kind === "request" ? p.reply_to : undefined,
     });
@@ -303,13 +336,9 @@ export function mini(
     const subscriptionId = active.id;
     let httpStatus: number;
     try {
-      httpStatus = await notify(active, undefined, id);
+      httpStatus = (await notify(active, undefined, id)).status;
     } catch (error) {
-      const errorClass =
-        error instanceof Error && ["AbortError", "TimeoutError", "TypeError"].includes(error.name)
-          ? error.name
-          : "Error";
-      log({ failed: id, failedAt: Date.now(), subscriptionId, errorClass });
+      log({ failed: id, failedAt: Date.now(), subscriptionId, errorClass: errorClass(error) });
       throw Error();
     }
     if (httpStatus < 200 || httpStatus >= 300) {
@@ -326,7 +355,11 @@ export function mini(
     });
     return { message_id: id };
   }
-  function changeSubscription(next?: Subscription) {
+  function changeSubscription(
+    next?: Subscription,
+    ttlMs: number | null = null,
+    refreshBefore: number | null = null,
+  ) {
     const previous = active;
     const subscriptionId = next?.id ?? previous?.id;
     if (!subscriptionId) throw Error();
@@ -335,6 +368,8 @@ export function mini(
     log({
       subscription: !next ? "unsubscribe" : previous?.id === next.id ? "renew" : "subscribe",
       subscriptionAt: Date.now(),
+      ttlMs,
+      refreshBefore,
       subscriptionId,
       idChanged: previous?.id !== next?.id,
       urlChanged: previous?.url !== next?.url,
@@ -373,11 +408,30 @@ export function mini(
         )
           throw Error();
         const s = { id: active?.url === url ? active.id : token(), secret, url };
-        await notify(s, token());
-        changeSubscription(s);
+        const challenge = token();
+        let httpStatus: number | undefined;
+        try {
+          const res = await notify(s, challenge);
+          httpStatus = res.status;
+          if (
+            httpStatus < 200 ||
+            httpStatus >= 300 ||
+            JSON.parse(res.body.toString()).challenge !== challenge
+          )
+            throw Error();
+        } catch (error) {
+          log({
+            verificationFailedAt: Date.now(),
+            urlMatches: active?.url === url,
+            ...(httpStatus === undefined ? { errorClass: errorClass(error) } : { httpStatus }),
+          });
+          throw Error();
+        }
+        const refreshBefore = Date.now() + Math.min(p.ttlMs ?? 3600000, 3600000);
+        changeSubscription(s, p.ttlMs ?? null, refreshBefore);
         return {
           id: s.id,
-          refreshBefore: new Date(Date.now() + Math.min(p.ttlMs ?? 3600000, 3600000)).toISOString(),
+          refreshBefore: new Date(refreshBefore).toISOString(),
           cursor: null,
           truncated: false,
         };
