@@ -38,7 +38,14 @@ export type Entry =
     }
   | {
       id: string;
-      status: "delivered" | "failed" | "undelivered" | "notice_failed" | "notice_delivered";
+      status:
+        | "unknown"
+        | "notice_unknown"
+        | "delivered"
+        | "failed"
+        | "undelivered"
+        | "notice_failed"
+        | "notice_delivered";
       to?: string;
       path?: "orchestration";
       error?: string;
@@ -163,7 +170,10 @@ export function mini(
       const row = receipts.get(entry.id);
       if (row) {
         row.delivery = entry.status;
-        row.reason = entry.status === "failed" ? entry.error || "Orca delivery failed" : undefined;
+        row.reason =
+          entry.status === "failed" || entry.status === "unknown"
+            ? entry.error || "Orca delivery failed"
+            : undefined;
       }
     }
     if ("key" in entry) {
@@ -237,9 +247,16 @@ export function mini(
     try {
       await deliver(to, subject, text, notice);
     } catch (error) {
+      const unknown = deliveryErrorText(error) === "Orca CLI timed out";
       log({
         ...target,
-        status: notice ? "notice_failed" : "failed",
+        status: unknown
+          ? notice
+            ? "notice_unknown"
+            : "unknown"
+          : notice
+            ? "notice_failed"
+            : "failed",
         error: deliveryErrorText(error),
       });
       return false;
@@ -270,14 +287,27 @@ export function mini(
       true,
     );
   }
+  const queues = new Map<string, Promise<boolean>>();
+  function enqueue(to: string, id: string, subject: string, text: string, notice = false) {
+    const run = () => mail(id, to, subject, text, notice);
+    const prior = queues.get(to);
+    const job = prior ? prior.then(run, run) : run();
+    queues.set(to, job);
+    const clear = () => {
+      if (queues.get(to) === job) queues.delete(to);
+    };
+    void job.then(clear, clear);
+    return job;
+  }
   class Rejection extends Error {}
-  async function send(raw: unknown, local = true) {
+  async function send(raw: unknown, local = true, background = false) {
     const p = local ? outgoing.parse(raw) : dailySchemas.post_message.parse(raw);
     if ("context_ref" in p && p.context_ref !== context)
       throw new Rejection("context_ref が一致しません。");
     const key = JSON.stringify([local, "request_ref" in p ? p.request_ref : p.client_msg_id]);
     const prior = seen.get(key);
     if (prior) {
+      if ("start" in p && p.start) throw new Rejection("already_started");
       const original = !local && roots.get(prior);
       return { message_id: prior, duplicate: true, ...(original ? { original } : {}) };
     }
@@ -285,6 +315,11 @@ export function mini(
     const id = token();
     const first = p.text.split(/\r?\n/, 1)[0];
     const original = local && p.kind === "request" ? id : roots.get(first);
+    if ("start" in p && p.start) {
+      if (!original) throw new Rejection("unknown_request");
+      const reason = discovery.refusal(original, first);
+      if (reason) throw new Rejection(reason);
+    }
     const reference = local && p.kind !== "request" ? first : undefined;
     if (reference !== undefined && (!original || !p.text.slice(first.length).trim())) throw Error();
     if (local && p.kind === "answer" && !messages.get(first)?.[1]?.startsWith("Dot｜質問｜"))
@@ -322,20 +357,24 @@ export function mini(
     if (!local) {
       const to = (original && receivers.get(original)) || fallback;
       if (!to) log({ id, status: "undelivered" });
-      else if (
-        !(await mail(id, to, `Dot｜${label} ${original ?? id}`, lines.join("\n"))) &&
-        fallback
-      ) {
-        const hint = original
-          ? `依頼元は dot-send answer ${original} で確認できます。`
-          : "元依頼は不明です。";
-        await mail(
-          id,
-          fallback,
-          "Dot｜配送失敗",
-          `宛先 ${to} への配送に失敗しました。発言 ${id}。${hint}`,
-          true,
+      else {
+        const job = enqueue(to, id, `Dot｜${label} ${original ?? id}`, lines.join("\n")).then(
+          async (ok) => {
+            if (ok || !fallback) return;
+            const hint = original
+              ? `依頼元は dot-send answer ${original} で確認できます。`
+              : "元依頼は不明です。";
+            await enqueue(
+              fallback,
+              id,
+              "Dot｜配送失敗",
+              `宛先 ${to} への配送を確認できません。発言 ${id}。${hint}`,
+              true,
+            );
+          },
         );
+        if (background) void job.catch(() => console.error("Delivery log failed"));
+        else await job;
       }
       return { message_id: id };
     }
@@ -480,7 +519,7 @@ export function mini(
               "投稿形式が不正です。必須項目、ID（1〜256文字）、空の本文、種類、予定時刻を確認してください。",
             );
           try {
-            const result = await send(t.arguments, false);
+            const result = await send(t.arguments, false, true);
             return report({
               ...result,
               original: roots.get(result.message_id) ?? null,

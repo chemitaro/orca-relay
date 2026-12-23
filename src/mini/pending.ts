@@ -84,5 +84,12 @@ export function pendingIndex() {
       more: rows.length > 50,
     };
   }
-  return { record, list };
+  function refusal(root: string, id: string) {
+    if (cancelled.has(root) || cancelled.has(id)) return "cancelled";
+    const row = requests.get(root);
+    if (!row) return "unknown_request";
+    if (id === root ? !row.posted : row.final && row.supplementIds.includes(id)) return;
+    return "already_started";
+  }
+  return { record, list, refusal };
 }
