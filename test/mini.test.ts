@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import test from "node:test";
-import { command } from "../src/mini/delivery.ts";
+import { command, delivery } from "../src/mini/delivery.ts";
 import { authorized, type Entry, mini, receiver } from "../src/mini/relay.ts";
 import { name, readResponse, sign } from "../src/mini/webhook.ts";
 
@@ -618,4 +618,154 @@ test("list_pending is advertised read-only and requires context", async () => {
     },
   );
   await assert.rejects(relay.call("tools/call", { name: "list_pending", arguments: {} }));
+});
+
+test("only one concurrent start is saved and delivered", async () => {
+  const { relay, sub, calls, log } = setup("term_demo");
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send(input)).message_id;
+  const start = (request_ref: string, id = r) =>
+    relay.call("tools/call", {
+      name: "post_message",
+      arguments: { request_ref, kind: "progress", start: true, text: `${id}\n開始` },
+    });
+  const results = await Promise.all([start("x"), start("y")]);
+  assert.partialDeepStrictEqual(results[1], { structuredContent: { reason: "already_started" } });
+  assert.equal(calls.length, 1);
+  assert.equal(log.filter((e) => "key" in e && !e.local).length, 1);
+  assert.partialDeepStrictEqual(await start("z", "unknown"), {
+    structuredContent: { reason: "unknown_request" },
+  });
+  relay.record({ cancel: r });
+  assert.partialDeepStrictEqual(await start("w"), { structuredContent: { reason: "cancelled" } });
+});
+test("saved tool calls return before ordered delivery", { timeout: 2000 }, async () => {
+  const gate = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const relay = mini(
+    "demo",
+    async (_, subject) => {
+      calls.push(subject);
+      await gate.promise;
+    },
+    () => {},
+    {
+      resolve: async () => [],
+      send: async () => {
+        throw Error();
+      },
+    },
+    undefined,
+    undefined,
+    "term_demo",
+  );
+  await relay.call("tools/call", post);
+  await relay.call("tools/call", {
+    ...post,
+    arguments: { ...post.arguments, request_ref: "next" },
+  });
+  assert.equal(calls.length, 1);
+  gate.resolve();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls.length, 2);
+});
+test("timeout replays only with an Orca request ID, at most once", async () => {
+  for (const mode of ["missing", "success", "timeout"]) {
+    const uuid = randomUUID();
+    const attempts: string[][] = [];
+    const send = delivery("fake", async (_, args, stdin, timeout) => {
+      assert.equal(timeout, 60000);
+      assert.equal(stdin, "本文");
+      attempts.push(args);
+      if (attempts.length === 2 && mode === "success") return { stdout: '{"ok":true}', stderr: "" };
+      throw {
+        killed: true,
+        signal: "SIGTERM",
+        stdout: JSON.stringify({
+          error: {
+            code: "runtime_timeout",
+            data: { orchestrationRequestId: mode === "missing" ? undefined : uuid },
+          },
+        }),
+      };
+    });
+    const result = send("term_demo", "確認", "本文");
+    if (mode === "success") await result;
+    else await assert.rejects(result, { message: "Orca CLI timed out" });
+    assert.equal(attempts.length, mode === "missing" ? 1 : 2);
+    if (attempts.length === 2)
+      assert.deepEqual(attempts[1], [...attempts[0], "--retry-request", uuid]);
+  }
+});
+test("a final answer permits one start per pending supplement across replay", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send(input)).message_id;
+  await relay.send({ ...post.arguments, text: r }, false);
+  const m = (await relay.send({ client_msg_id: "m", kind: "message", text: `${r}\n補足` }))
+    .message_id;
+  const next = setup();
+  log.forEach(next.relay.record);
+  const start = (id: string) =>
+    next.relay.call("tools/call", {
+      name: "post_message",
+      arguments: {
+        context_ref: "demo",
+        client_msg_id: id,
+        kind: "progress",
+        start: true,
+        text: `${m}\n開始`,
+      },
+    });
+  assert.partialDeepStrictEqual(await start("first"), {
+    structuredContent: { status: "saved", original: r },
+  });
+  assert.partialDeepStrictEqual(await start("second"), {
+    structuredContent: { reason: "already_started" },
+  });
+});
+
+test("unknown delivery survives the notice and log replay", async () => {
+  const log: Entry[] = [];
+  const calls: string[] = [];
+  const relay = mini(
+    "demo",
+    delivery("fake", async (_, args) => {
+      calls.push(args[5]);
+      if (calls.length === 1) throw { killed: true, signal: "SIGTERM" };
+      return { stdout: '{"ok":true}', stderr: "" };
+    }),
+    (e) => log.push(e),
+    {
+      resolve: async () => [],
+      send: async () => {
+        throw Error();
+      },
+    },
+    undefined,
+    undefined,
+    "term_default",
+  );
+  const original = randomBytes(24).toString("base64url");
+  log.push({
+    id: original,
+    original,
+    key: "legacy",
+    local: true,
+    lines: ["Orca｜依頼"],
+    reply_to: "term_demo",
+  });
+  relay.record(log[0]);
+  await relay.call("tools/call", { ...post, arguments: { ...post.arguments, text: original } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, ["term_demo", "term_default"]);
+  assert.partialDeepStrictEqual(log.at(-1), { status: "notice_delivered" });
+  const restored = setup().relay;
+  log.forEach(restored.record);
+  for (const target of [relay, restored]) {
+    assert.partialDeepStrictEqual(
+      await target.call("tools/call", { name: "get_receipts", arguments: { original } }),
+      { structuredContent: { messages: [{ delivery: "unknown", reason: "Orca CLI timed out" }] } },
+    );
+  }
 });

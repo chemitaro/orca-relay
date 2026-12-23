@@ -35,31 +35,72 @@ function response(output: string) {
     return undefined;
   }
 }
-function failure(stdout: string, stderr: string, code?: string | number, timedOut = false) {
+function failure(stdout: string, stderr: string, code?: string | number) {
   const error = response(stdout)?.error ?? response(stderr)?.error;
   if (error?.code === "no_active_sender_terminal")
     return new DeliveryError(
       "no_active_sender_terminal: Pass --from with your own terminal handle",
     );
-  if (timedOut) return new DeliveryError("Orca CLI timed out");
   if (code === "ENOENT") return new DeliveryError("Orca CLI executable not found");
   if (code === "EACCES") return new DeliveryError("Orca CLI permission denied");
   if (typeof code === "number") return new DeliveryError(`Orca CLI exited with code ${code}`);
   return new DeliveryError(error ? "Orca CLI rejected delivery" : "Invalid Orca CLI response");
 }
 
-export function delivery(executable: string) {
+async function execute(executable: string, args: string[], stdin: string, timeout: number) {
+  const run = promisify(execFile)(executable, args, { env: {}, timeout, maxBuffer: 65536 });
+  run.child.stdin?.on("error", () => {}).end(stdin);
+  const { stdout, stderr } = await run;
+  return { stdout, stderr };
+}
+export function delivery(executable: string, run = execute) {
   return async (to: string, subject: string, text: string, notice = false) => {
     const { args, stdin } = command(to, subject, text, notice);
-    const run = promisify(execFile)(executable, args, {
-      env: {},
-      timeout: 10000,
-      maxBuffer: 65536,
-    });
-    run.child.stdin?.on("error", () => {}).end(stdin);
-    const { stdout, stderr } = await run.catch((error) => {
-      throw failure(error.stdout, error.stderr, error.code, error.timedOut);
-    });
-    if (response(stdout)?.ok !== true) throw failure(stdout, stderr);
+    async function attempt(retry?: string): Promise<void> {
+      let stdout = "",
+        stderr = "",
+        code: string | number | undefined,
+        timedOut = false,
+        failed = false;
+      try {
+        ({ stdout, stderr } = await run(
+          executable,
+          retry ? [...args, "--retry-request", retry] : args,
+          stdin,
+          60000,
+        ));
+      } catch (cause) {
+        failed = true;
+        const err = cause as {
+          stdout?: string;
+          stderr?: string;
+          code?: string | number;
+          killed?: boolean;
+          signal?: string;
+          timedOut?: boolean;
+        };
+        stdout = err.stdout ?? "";
+        stderr = err.stderr ?? "";
+        code = err.code;
+        timedOut = !!err.timedOut || !!(err.killed && err.signal === "SIGTERM");
+      }
+      const result = response(stdout);
+      if (!failed && result?.ok === true) return;
+      const error = result?.error ?? response(stderr)?.error;
+      if (timedOut || error?.code === "runtime_timeout") {
+        const id = error?.data?.orchestrationRequestId;
+        // Replay only an identity issued by Orca. A killed CLI may have printed nothing.
+        if (
+          !retry &&
+          typeof id === "string" &&
+          /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
+        )
+          return attempt(id);
+        throw new DeliveryError("Orca CLI timed out");
+      }
+      if (retry) throw new DeliveryError("Orca CLI timed out");
+      throw failure(stdout, stderr, code);
+    }
+    return attempt();
   };
 }
