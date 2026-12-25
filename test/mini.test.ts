@@ -358,12 +358,17 @@ test("Dot post receipts distinguish rejection, storage and duplicate across rest
     structuredContent: {
       original,
       messages: [
-        { message_id, saved: true, delivery: "delivered" },
-        { saved: true, delivery: "failed", reason: "Orca delivery failed" },
+        { message_id, to: "term_owner", saved: true, delivery: "delivered" },
+        {
+          saved: true,
+          first_failure: "unknown",
+          delivery: "failed",
+          reason: "Orca delivery failed",
+        },
       ],
     },
   });
-  assert.doesNotMatch(JSON.stringify(receipt), /term_owner|mail failure/);
+  assert.doesNotMatch(JSON.stringify(receipt), /mail failure/);
 });
 
 test("webhook stalls aggregate once across restart until a matching Dot post", async () => {
@@ -766,6 +771,100 @@ test("unknown delivery survives the notice and log replay", async () => {
     assert.partialDeepStrictEqual(
       await target.call("tools/call", { name: "get_receipts", arguments: { original } }),
       { structuredContent: { messages: [{ delivery: "unknown", reason: "Orca CLI timed out" }] } },
+    );
+  }
+});
+
+test("redirect only confirmed rejection to the latest sender and never replay on restart", async () => {
+  const owner = `orca_session_id:${randomUUID()}`,
+    next = `orca_session_id:${randomUUID()}`;
+  for (const mode of [
+    "alive",
+    "message",
+    "answer",
+    "both",
+    "timeout",
+    "unknown",
+    "legacy",
+    "same",
+  ]) {
+    const { relay, sub, log } = setup();
+    await relay.call("events/subscribe", sub);
+    const original = (await relay.send({ ...input, reply_to: owner })).message_id;
+    const q = (await relay.send({ request_ref: "q", kind: "question", text: original }, false))
+      .message_id;
+    await relay.send({
+      kind: "message",
+      client_msg_id: "m",
+      text: `${original}\n補足`,
+      reply_to: mode === "legacy" ? undefined : mode === "answer" ? owner : next,
+    });
+    if (mode === "answer" || mode === "same")
+      await relay.send({
+        kind: "answer",
+        client_msg_id: "a2",
+        text: `${q}\n回答`,
+        reply_to: mode === "same" ? owner : next,
+      });
+    const calls: string[][] = [];
+    const target = mini(
+      "demo",
+      delivery("fake", async (_, args, body) => {
+        calls.push([args[5], body]);
+        if (mode === "timeout") throw { timedOut: true };
+        if (mode === "unknown") throw { code: 1, stderr: "private" };
+        if (mode === "both" || (mode !== "alive" && args[5] === owner))
+          throw {
+            code: 1,
+            stderr: JSON.stringify({
+              error: { code: "session_caller_not_live", message: "private" },
+            }),
+          };
+        return { stdout: '{"ok":true}', stderr: "" };
+      }),
+      (e) => log.push(e),
+      {
+        resolve: async () => [],
+        send: async () => {
+          throw Error();
+        },
+      },
+    );
+    log.forEach(target.record);
+    const reply = { ...post.arguments, text: `${original}\n結果` };
+    const { message_id } = await target.send(reply, false);
+    const redirect = ["message", "answer", "both"].includes(mode);
+    assert.deepEqual(
+      calls.map((c) => c[0]),
+      redirect ? [owner, next] : [owner],
+      mode,
+    );
+    assert(!JSON.stringify(log).includes("private"));
+    if (!redirect) continue;
+    assert.equal(
+      calls[1][1],
+      calls[0][1].replace("\nBEGIN ", "\n元の宛先は終了。最後に送った会話へ転送\nBEGIN "),
+    );
+    const restored = setup();
+    log.slice(0, -1).forEach(restored.relay.record);
+    await restored.relay.send(reply, false);
+    assert.equal(restored.calls.length, 0);
+    restored.relay.record(log[log.length - 1]);
+    assert.partialDeepStrictEqual(
+      await restored.relay.call("tools/call", { name: "get_receipts", arguments: { original } }),
+      {
+        structuredContent: {
+          messages: [
+            {},
+            {
+              message_id,
+              to: next,
+              first_failure: "session_caller_not_live",
+              delivery: mode === "both" ? "failed" : "delivered",
+            },
+          ],
+        },
+      },
     );
   }
 });
