@@ -24,7 +24,43 @@ export function command(to: string, subject: string, text: string, notice = fals
 
 // execFile errors can include the command, message body and raw diagnostics.
 // Only log text built from known failure categories.
-class DeliveryError extends Error {}
+const rejections = new Set([
+  "session_caller_not_live",
+  "session_caller_unknown",
+  "session_caller_host_boundary",
+  "session_caller_provider_id",
+  "terminal_not_found",
+  "terminal_exited",
+  "dispatch_inactive",
+  "no_active_sender_terminal",
+]);
+class DeliveryError extends Error {
+  kind: string;
+  rejected: boolean;
+  constructor(message: string, code?: unknown, noEffects = false) {
+    super(message);
+    this.kind =
+      typeof code === "string" && (rejections.has(code) || code === "runtime_timeout")
+        ? code
+        : "unknown";
+    this.rejected = noEffects || rejections.has(this.kind);
+  }
+}
+export function failureKind(error: unknown) {
+  return error instanceof DeliveryError ? error.kind : "unknown";
+}
+export function redirect(error: unknown, to: string, next: string | undefined, text: string) {
+  if (
+    !(error instanceof DeliveryError && error.rejected) ||
+    !next?.startsWith("orca_session_id:") ||
+    next === to
+  )
+    return;
+  return {
+    to: next,
+    text: text.replace("\nBEGIN ", "\n元の宛先は終了。最後に送った会話へ転送\nBEGIN "),
+  };
+}
 export function deliveryErrorText(error: unknown) {
   return error instanceof DeliveryError ? error.message : "Orca delivery failed";
 }
@@ -40,11 +76,21 @@ function failure(stdout: string, stderr: string, code?: string | number) {
   if (error?.code === "no_active_sender_terminal")
     return new DeliveryError(
       "no_active_sender_terminal: Pass --from with your own terminal handle",
+      error.code,
     );
   if (code === "ENOENT") return new DeliveryError("Orca CLI executable not found");
   if (code === "EACCES") return new DeliveryError("Orca CLI permission denied");
-  if (typeof code === "number") return new DeliveryError(`Orca CLI exited with code ${code}`);
-  return new DeliveryError(error ? "Orca CLI rejected delivery" : "Invalid Orca CLI response");
+  if (typeof code === "number")
+    return new DeliveryError(
+      `Orca CLI exited with code ${code}`,
+      error?.code,
+      error?.data?.effectsApplied === false,
+    );
+  return new DeliveryError(
+    error ? "Orca CLI rejected delivery" : "Invalid Orca CLI response",
+    error?.code,
+    error?.data?.effectsApplied === false,
+  );
 }
 
 async function execute(executable: string, args: string[], stdin: string, timeout: number) {
@@ -96,7 +142,10 @@ export function delivery(executable: string, run = execute) {
           /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(id)
         )
           return attempt(id);
-        throw new DeliveryError("Orca CLI timed out");
+        throw new DeliveryError(
+          "Orca CLI timed out",
+          error?.code === "runtime_timeout" ? "runtime_timeout" : undefined,
+        );
       }
       if (retry) throw new DeliveryError("Orca CLI timed out");
       throw failure(stdout, stderr, code);

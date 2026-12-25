@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import { z } from "zod";
-import { deliveryErrorText } from "./delivery.ts";
+import { deliveryErrorText, failureKind, redirect } from "./delivery.ts";
 import { DisplaySizeError, envelope } from "./envelope.ts";
 import { pendingIndex } from "./pending.ts";
 export function equal(a: string, b: string) {
@@ -46,6 +46,7 @@ export type Entry =
         | "undelivered"
         | "notice_failed"
         | "notice_delivered";
+      first_failure?: string;
       to?: string;
       path?: "orchestration";
       error?: string;
@@ -120,11 +121,19 @@ export function mini(
   let active = initial;
   const messages = new Map<string, string[]>(),
     roots = new Map<string, string>(),
+    latest = new Map<string, string>(),
     receivers = new Map<string, string>(),
     seen = new Map<string, string>();
   const receipts = new Map<
     string,
-    { message_id: string; saved: true; delivery: string; reason?: string }
+    {
+      message_id: string;
+      saved: true;
+      delivery: string;
+      reason?: string;
+      to?: string;
+      first_failure?: string;
+    }
   >();
   const pending = new Map<string, number>();
   const lastDot = new Map<string, string>();
@@ -170,6 +179,8 @@ export function mini(
       const row = receipts.get(entry.id);
       if (row) {
         row.delivery = entry.status;
+        if ("to" in entry) row.to = entry.to;
+        if ("first_failure" in entry) row.first_failure ??= entry.first_failure;
         row.reason =
           entry.status === "failed" || entry.status === "unknown"
             ? entry.error || "Orca delivery failed"
@@ -183,6 +194,8 @@ export function mini(
         roots.set(entry.id, entry.original);
         if (entry.local && entry.original === entry.id && entry.reply_to)
           receivers.set(entry.id, entry.reply_to);
+        if (entry.local && entry.original !== entry.id && entry.reply_to)
+          latest.set(entry.original, entry.reply_to);
       }
       seen.set(entry.key, entry.id);
       // Keep the routing line in the log for dot-send answer, but omit it from the v3 body.
@@ -242,7 +255,14 @@ export function mini(
       ? error.name
       : "Error";
   }
-  async function mail(id: string, to: string, subject: string, text: string, notice = false) {
+  async function mail(
+    id: string,
+    to: string,
+    subject: string,
+    text: string,
+    notice = false,
+    redirected = false,
+  ): Promise<boolean> {
     const target = { id, to, path: "orchestration" as const };
     try {
       await deliver(to, subject, text, notice);
@@ -258,7 +278,13 @@ export function mini(
             ? "notice_failed"
             : "failed",
         error: deliveryErrorText(error),
+        ...(!notice && !redirected && { first_failure: failureKind(error) }),
       });
+      const original = roots.get(id);
+      if (!notice && !redirected && original && receivers.has(original)) {
+        const retry = redirect(error, to, latest.get(original), text);
+        if (retry) return mail(id, retry.to, subject, retry.text, false, true);
+      }
       return false;
     }
     log({ ...target, status: notice ? "notice_delivered" : "delivered" });
@@ -352,7 +378,7 @@ export function mini(
       local,
       dotAt: local ? undefined : Date.now(),
       original,
-      reply_to: "reply_to" in p && p.kind === "request" ? p.reply_to : undefined,
+      reply_to: "reply_to" in p ? p.reply_to : undefined,
     });
     if (!local) {
       const to = (original && receivers.get(original)) || fallback;
@@ -368,7 +394,7 @@ export function mini(
               fallback,
               id,
               "Dot｜配送失敗",
-              `宛先 ${to} への配送を確認できません。発言 ${id}。${hint}`,
+              `宛先 ${receipts.get(id)?.to ?? to} への配送を確認できません。発言 ${id}。${hint}`,
               true,
             );
           },
