@@ -780,6 +780,7 @@ test("redirect only confirmed rejection to the latest sender and never replay on
     next = `orca_session_id:${randomUUID()}`;
   for (const mode of [
     "alive",
+    "notice",
     "message",
     "answer",
     "both",
@@ -790,7 +791,13 @@ test("redirect only confirmed rejection to the latest sender and never replay on
   ]) {
     const { relay, sub, log } = setup();
     await relay.call("events/subscribe", sub);
-    const original = (await relay.send({ ...input, reply_to: owner })).message_id;
+    const original = (
+      await relay.send({
+        ...input,
+        reply_to: owner,
+        ...(mode === "notice" ? { delivery: "notice" } : {}),
+      })
+    ).message_id;
     const q = (await relay.send({ request_ref: "q", kind: "question", text: original }, false))
       .message_id;
     await relay.send({
@@ -833,7 +840,9 @@ test("redirect only confirmed rejection to the latest sender and never replay on
     log.forEach(target.record);
     const reply = { ...post.arguments, text: `${original}\n結果` };
     const { message_id } = await target.send(reply, false);
-    const redirect = ["message", "answer", "both"].includes(mode);
+    const redirect = ["message", "answer", "both", "notice"].includes(mode);
+    if (mode === "notice")
+      assert.equal(calls[1][1], `${original} 最終 6 bytes dot-send answer ${original}`);
     assert.deepEqual(
       calls.map((c) => c[0]),
       redirect ? [owner, next] : [owner],
@@ -866,5 +875,32 @@ test("redirect only confirmed rejection to the latest sender and never replay on
         },
       },
     );
+  }
+});
+
+test("notice survives replay and leaves questions and legacy requests intact", async () => {
+  const { relay, sub, log } = setup();
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, delivery: "notice" })).message_id;
+  const old = (await relay.send({ ...input, client_msg_id: "old" })).message_id;
+  await assert.rejects(
+    relay.send({ ...input, kind: "message", text: r + "\nx", delivery: "notice" }),
+  );
+  const next = setup("bot:Demo");
+  for (const entry of JSON.parse(JSON.stringify(log))) next.relay.record(entry);
+  for (const root of [r, old]) {
+    for (const kind of ["progress", "question", "result"]) {
+      const text = root + "\r\n本文";
+      await next.relay.send({ request_ref: root + kind, kind, text }, false);
+      const row = next.log.findLast((e) => "key" in e);
+      assert.ok(row && "lines" in row && row.lines.includes(text));
+      const label = row.lines[1].split("｜")[1];
+      assert.deepEqual(next.calls.at(-1)?.slice(1, 3), [
+        `Dot｜${label} ${root}`,
+        root === r && kind !== "question"
+          ? `${r} ${label} 6 bytes dot-send answer ${r}`
+          : row.lines.join("\n"),
+      ]);
+    }
   }
 });
