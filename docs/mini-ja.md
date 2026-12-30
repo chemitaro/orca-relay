@@ -11,6 +11,7 @@
 購読成功後、`node <中継>/src/mini/main.ts <専用ディレクトリ> send` の標準入力に JSON を一度渡します。本文をシェルの命令に展開しないでください。
 
 - 依頼は kind に request、text に本文、client_msg_id に発言ごとに一意の ID を指定します。任意の reply_to に依頼元の `orca_session_id:<uuid>`、`term_<id>`、または `bot:<名前またはID>` を指定します。返った message_id が元依頼の ID（R）です。
+- request にだけ任意で `"delivery":"notice"` を指定できます。進み具合と最終は R、種類、先頭の参照行を除く本文の UTF-8 バイト数、`dot-send answer R` を1行で届けます。質問は全文のままです。ログには全文が残り、再起動後も指定が続きます。省略時は従来どおり全文です。
 - 補足（message）は R、回答（answer）は質問の message_id を本文の1行目に単独で書きます。中継はログで元依頼や質問を照合し、特定できない場合や続く本文がない場合は送信を拒否します。補足・回答の reply_to は転送候補として記録し、最初の配送先は変えません。
 - Dot が取得する v3 の見出しには発言 ID（M）と元依頼 R、回答の場合だけ質問 ID（Q）が入ります。最初は M と R が同じです。カスタム指示「orca-relayからの依頼」への参照に続き、BEGIN と END で本文だけを囲み、末尾に「返信の1行目：〈R〉」を付けます。補足・回答の照合用の先頭行はログに残します。
 - Dot からの返信は v2 のまま、`orchestration send --from orca-relay` でチャットと bot には handoff、端末には question として届けます。元依頼が不明か reply_to が未指定なら、専用ディレクトリの attach.json の `default_reply_to` を使います。形式は reply_to と同じです。例えば `{"default_reply_to":"bot:Demo"}` の Demo を対象の名前または ID に置き換えると、その時点の Home チャットに届きます。設定変更後は再起動します。
