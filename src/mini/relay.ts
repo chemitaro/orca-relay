@@ -84,6 +84,13 @@ export type Entry =
       subscriptionId?: string;
       answered: boolean;
     }
+  | {
+      original: string;
+      resendAt: number;
+      subscriptionId?: string;
+      httpStatus?: number;
+      errorClass?: string;
+    }
   | { id: string; stallAt: number; overdue: string[] };
 export const receiver = z.union([
   z.string().regex(/^bot:[^\s\p{Cc}](?:[^\p{Cc}\p{Zl}\p{Zp}]*[^\s\p{Cc}])?$/u),
@@ -144,6 +151,9 @@ export function mini(
   const lastDot = new Map<string, string>();
   let lastNotice: number | undefined;
   const reported = new Set<string>();
+  // Accepted requests that may still need their one re-send.
+  const unread = new Map<string, number>();
+  const opened = new Set<string>(reads?.opened);
   const startup = Date.now();
   let notifications: number[] = [];
   let lastPost: number | undefined;
@@ -163,6 +173,11 @@ export function mini(
       !pending.has(entry.original)
     )
       pending.set(entry.original, entry.webhookAt);
+    if ("webhookAt" in entry && entry.id === entry.original)
+      unread.set(entry.original, entry.webhookAt);
+    // The attempt row, written first, settles the request; the outcome row changes nothing.
+    if ("resendAt" in entry && unread.delete(entry.original) && entry.resendAt >= startup - 3600000)
+      notifications.push(entry.resendAt);
     if ("stallAt" in entry) {
       lastNotice = entry.stallAt;
       postedSinceNotice = false;
@@ -322,6 +337,26 @@ export function mini(
       true,
     );
   }
+  // The same request under a new event ID: Dot's start post is accepted only once per request.
+  async function checkResend(now = Date.now()) {
+    for (const [original, at] of unread) {
+      if (now - at < 600000) continue;
+      if (now - at > 86400000 || opened.has(original) || discovery.refusal(original, original)) {
+        unread.delete(original);
+        continue;
+      }
+      if (!active) return;
+      const row = { original, resendAt: now };
+      const subscriptionId = active.id;
+      log(row);
+      try {
+        const { status } = await notify(active, undefined, original);
+        log({ ...row, subscriptionId, httpStatus: status });
+      } catch (error) {
+        log({ ...row, subscriptionId, errorClass: errorClass(error) });
+      }
+    }
+  }
   const queues = new Map<string, Promise<boolean>>();
   function enqueue(to: string, id: string, subject: string, text: string, notice = false) {
     const run = () => mail(id, to, subject, text, notice);
@@ -479,6 +514,7 @@ export function mini(
     const original = typeof id === "string" ? roots.get(id) : undefined;
     const { requests, messages: receipts } =
       (result as { structuredContent?: { requests?: []; messages?: [] } })?.structuredContent ?? {};
+    if (result && data.name === "get_message" && original) opened.add(original);
     const count = result ? ((requests ?? receipts)?.length ?? 1) : 0;
     reads?.record({ readAt: Date.now(), tool: data.name, original, count, ok: !!result });
   }
@@ -620,5 +656,6 @@ export function mini(
     send,
     record,
     checkStall,
+    checkResend,
   };
 }
