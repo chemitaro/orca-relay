@@ -8,6 +8,11 @@ const limit = 1_000_000;
 export function readLog(file: string, warn: (message: string) => void = console.error) {
   const older = `${file}.1`;
   let latest = lastRead(file) ?? lastRead(older);
+  const opened = new Set(
+    [older, file]
+      .flatMap(rows)
+      .flatMap((row) => (row.tool === "get_message" && row.ok && row.original) || []),
+  );
   function record(entry: Read) {
     latest = entry.readAt;
     try {
@@ -19,22 +24,25 @@ export function readLog(file: string, warn: (message: string) => void = console.
       warn("Dot read log failed");
     }
   }
-  return { record, last: () => latest };
+  return { record, last: () => latest, opened };
 }
 
-function lastRead(file: string): number | undefined {
+function rows(file: string): Partial<Read>[] {
   let lines: string[];
   try {
     lines = readFileSync(file, "utf8").split("\n");
   } catch {
-    return;
+    return [];
   }
-  for (const line of lines.reverse()) {
+  return lines.filter(Boolean).flatMap((line) => {
     try {
-      const { readAt } = JSON.parse(line);
-      if (Number.isSafeInteger(readAt)) return readAt;
+      return JSON.parse(line) ?? [];
     } catch {
-      // Skip blank or torn lines.
+      return []; // Skip torn lines.
     }
-  }
+  });
+}
+
+function lastRead(file: string) {
+  return rows(file).findLast((row) => Number.isSafeInteger(row.readAt))?.readAt;
 }

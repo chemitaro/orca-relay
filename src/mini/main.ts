@@ -52,10 +52,10 @@ if (op === "send") {
     readLog(file("mini-reads.jsonl")),
   );
   if (existsSync(log)) separator = restore(log, relay.record);
-  setInterval(
-    () => void relay.checkStall().catch(() => console.error("Dot stall check failed")),
-    10000,
-  ).unref();
+  setInterval(() => {
+    void relay.checkStall().catch(() => console.error("Dot stall check failed"));
+    void relay.checkResend().catch(() => console.error("Dot re-send check failed"));
+  }, 10000).unref();
   for (const local of [true, false]) {
     const server = createServer(async (req, res) => {
       let id = null;
