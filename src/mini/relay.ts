@@ -4,6 +4,7 @@ import { z } from "zod";
 import { deliveryErrorText, failureKind, redirect } from "./delivery.ts";
 import { DisplaySizeError, envelope } from "./envelope.ts";
 import { pendingIndex } from "./pending.ts";
+import type { readLog } from "./reads.ts";
 export function equal(a: string, b: string) {
   const x = Buffer.from(a),
     y = Buffer.from(b);
@@ -119,6 +120,7 @@ export function mini(
   initial?: Subscription,
   save: (s?: Subscription) => void = () => {},
   fallback?: string,
+  reads?: ReturnType<typeof readLog>,
 ) {
   let active = initial;
   const messages = new Map<string, string[]>(),
@@ -306,6 +308,8 @@ export function mini(
     notifications = notifications.filter((at) => at > now - 3600000);
     const count = notifications.filter((at) => at <= now).length;
     const latest = lastPost === undefined ? "unknown" : new Date(lastPost).toISOString();
+    const readAt = reads?.last();
+    const lastRead = readAt === undefined ? "記録なし" : new Date(readAt).toISOString();
     const reason = leftovers
       ? "Dotの投稿後も未回答の依頼が残っています。"
       : "通知は受理されていますが、Dotから投稿がありません。以前はDot側で購読を解除し、再登録すると復旧しました。";
@@ -314,7 +318,7 @@ export function mini(
       id,
       "bot:CTO",
       leftovers ? "Dot｜未回答の依頼" : "Dot｜5分以上応答なし",
-      `${reason}5分以上待機中の未報告分は${overdue.length}件です。直近60分の通知は${count}件、Dotの最終投稿は${latest}です。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}`,
+      `${reason}5分以上待機中の未報告分は${overdue.length}件です。直近60分の通知は${count}件、Dotの最終投稿は${latest}です。元依頼R（先頭20件）\n${overdue.slice(0, 20).join("\n")}\nDotが最後に読みに来た時刻：${lastRead}`,
       true,
     );
   }
@@ -463,7 +467,31 @@ export function mini(
       secretChanged: previous?.secret !== next?.secret,
     });
   }
+  const readCall = z.object({
+    name: z.enum(["list_pending", "get_message", "get_receipts"]),
+    arguments: z.record(z.string(), z.unknown()).optional().catch(undefined),
+  });
+  function noteRead(params: unknown, result?: unknown) {
+    const { success, data } = readCall.safeParse(params);
+    if (!success) return;
+    const id = data.arguments?.[data.name === "get_message" ? "message_id" : "original"];
+    // Only a request this relay knows is written, never raw input.
+    const original = typeof id === "string" ? roots.get(id) : undefined;
+    const { requests, messages: receipts } =
+      (result as { structuredContent?: { requests?: []; messages?: [] } })?.structuredContent ?? {};
+    const count = result ? ((requests ?? receipts)?.length ?? 1) : 0;
+    reads?.record({ readAt: Date.now(), tool: data.name, original, count, ok: !!result });
+  }
   async function call(method: string, params: unknown) {
+    let result: unknown;
+    try {
+      result = await dispatch(method, params);
+      return result;
+    } finally {
+      if (method === "tools/call") noteRead(params, result);
+    }
+  }
+  async function dispatch(method: string, params: unknown) {
     switch (method) {
       case "initialize": {
         const { protocolVersion: v } = z.object({ protocolVersion: z.string() }).parse(params);
