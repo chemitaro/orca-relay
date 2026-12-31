@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { delivery } from "./delivery.ts";
 import { restore } from "./log.ts";
+import { readLog } from "./reads.ts";
 import { authorized, mini, receiver } from "./relay.ts";
 import { network } from "./webhook.ts";
 
@@ -48,6 +49,7 @@ if (op === "send") {
       renameSync(file(`${sub}.tmp`), file(sub));
     },
     receiver.optional().parse(attach.default_reply_to),
+    readLog(file("mini-reads.jsonl")),
   );
   if (existsSync(log)) separator = restore(log, relay.record);
   setInterval(

@@ -453,7 +453,7 @@ test("restart preserves reminder interval and already reported roots", async () 
   await relay.checkStall(start + 2100000);
   assert.equal(calls.length, 1);
   assert.match(calls[0][2], /再登録/);
-  assert.deepEqual(calls[0][2].split("\n").slice(1), ["b"]);
+  assert.deepEqual(calls[0][2].split("\n").slice(1, -1), ["b"]);
   await relay.checkStall(start + 3900000);
   assert.equal(calls.length, 1);
 });
@@ -495,7 +495,7 @@ test("a post leaves other overdue requests and lifts the cooldown", async () => 
   assert.equal(calls.length, 2);
   assert.match(calls[1][2], /未回答/);
   assert(calls[1][2].includes(new Date(reply.dotAt).toISOString()));
-  assert.deepEqual(calls[1][2].split("\n").slice(1), [b]);
+  assert.deepEqual(calls[1][2].split("\n").slice(1, -1), [b]);
 });
 
 test("restore groups recent backlog once and ignores stale requests", async () => {
@@ -512,7 +512,7 @@ test("restore groups recent backlog once and ignores stale requests", async () =
   await relay.checkStall(now + 1800000);
   assert.equal(calls.length, 1);
   assert.match(calls[0][2], /60分.*1件.*unknown/);
-  assert.deepEqual(calls[0][2].split("\n").slice(1), ["a", "b"]);
+  assert.deepEqual(calls[0][2].split("\n").slice(1, -1), ["a", "b"]);
 });
 
 test("verification keeps status when the response body breaks", async () => {
