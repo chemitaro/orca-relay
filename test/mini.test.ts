@@ -904,3 +904,96 @@ test("notice survives replay and leaves questions and legacy requests intact", a
     }
   }
 });
+
+test("record-only requests save every reply, mail nobody and survive replay", async () => {
+  const fallback = "bot:Demo";
+  const { relay, sub, calls, log } = setup(fallback);
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, delivery: "none" })).message_id;
+  const plain = (await relay.send({ ...input, client_msg_id: "plain" })).message_id;
+  await relay.send({
+    client_msg_id: "supplement",
+    kind: "message",
+    text: `${r}\n補足`,
+    reply_to: "term_later",
+  });
+  const next = setup(fallback);
+  for (const entry of log) next.relay.record(JSON.parse(JSON.stringify(entry)));
+  for (const [i, x] of [
+    { relay, calls, log },
+    { relay: next.relay, calls: next.calls, log: next.log },
+  ].entries()) {
+    const ids: string[] = [];
+    for (const kind of ["progress", "question", "result"]) {
+      const at = x.log.length;
+      const post = { request_ref: `${kind}${i}`, kind, text: `${r}\nmail failure` };
+      const { message_id: id } = await x.relay.send(post, false);
+      ids.push(id);
+      const saved = x.log[at];
+      assert("lines" in saved && saved.lines.join("\n").includes("mail failure"));
+      assert.deepEqual([saved.id, saved.original, saved.local], [id, r, false]);
+      assert.deepEqual(x.log.slice(at + 1), [{ id, status: "record_only" }]);
+    }
+    assert.equal(x.calls.length, 0);
+    const receipts = (await x.relay.call("tools/call", {
+      name: "get_receipts",
+      arguments: { original: r },
+    })) as { structuredContent: { messages: { message_id: string; delivery: string }[] } };
+    assert.deepEqual(
+      receipts.structuredContent.messages.map((m) => [m.message_id, m.delivery]),
+      ids.map((id) => [id, "record_only"]),
+    );
+    // Other posts without a receiver still reach the default.
+    for (const first of [plain, "unknown"])
+      await x.relay.send(
+        { request_ref: `${first}${i}`, kind: "progress", text: `${first}\n本文` },
+        false,
+      );
+    assert.deepEqual(
+      x.calls.map(([to]) => to),
+      [fallback, fallback],
+    );
+  }
+});
+
+test("record-only is rejected unsaved with reply_to or outside a request", async () => {
+  const { relay, sub, log, ids } = setup("bot:Demo");
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, delivery: "none" })).message_id;
+  const [rows, sent] = [log.length, ids.length];
+  for (const bad of [
+    { ...input, client_msg_id: "b", delivery: "none", reply_to: "term_demo" },
+    { client_msg_id: "c", kind: "message", text: `${r}\nx`, delivery: "none" },
+    { ...input, client_msg_id: "d", delivery: "other" },
+  ])
+    await assert.rejects(relay.send(bad));
+  assert.equal(log.length, rows);
+  assert.equal(ids.length, sent);
+});
+
+test("record-only requests keep the pending list and the stall notice", async () => {
+  const { relay, sub, calls, log } = setup("bot:Demo");
+  await relay.call("events/subscribe", sub);
+  const r = (await relay.send({ ...input, delivery: "none" })).message_id;
+  const accepted = log.find((e) => "webhookAt" in e);
+  assert(accepted && "webhookAt" in accepted);
+  const pending = async () =>
+    (
+      (await relay.call("tools/call", {
+        name: "list_pending",
+        arguments: { context_ref: "demo" },
+      })) as { structuredContent: { requests: { original: string; posted: boolean }[] } }
+    ).structuredContent.requests.map((x) => [x.original, x.posted]);
+  assert.deepEqual(await pending(), [[r, false]]);
+  await relay.checkStall(accepted.webhookAt + 300000);
+  assert.deepEqual(
+    calls.map(([to]) => to),
+    ["bot:CTO"],
+  );
+  await relay.send({ request_ref: "p", kind: "progress", text: `${r}\nx` }, false);
+  assert.deepEqual(await pending(), [[r, true]]);
+  await relay.send({ request_ref: "f", kind: "result", text: `${r}\nx` }, false);
+  assert.deepEqual(await pending(), []);
+  await relay.checkStall(Infinity);
+  assert.equal(calls.length, 1);
+});

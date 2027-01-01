@@ -12,6 +12,9 @@
 
 - 依頼は kind に request、text に本文、client_msg_id に発言ごとに一意の ID を指定します。任意の reply_to に依頼元の `orca_session_id:<uuid>`、`term_<id>`、または `bot:<名前またはID>` を指定します。返った message_id が元依頼の ID（R）です。
 - request にだけ任意で `"delivery":"notice"` を指定できます。進み具合と最終は R、種類、先頭の参照行を除く本文の UTF-8 バイト数、`dot-send answer R` を1行で届けます。質問は全文のままです。ログには全文が残り、再起動後も指定が続きます。省略時は従来どおり全文です。
+- request にだけ任意で `"delivery":"none"` を指定すると、その依頼への進み具合・質問・最終は mini.jsonl に全文を保存するだけで、どの会話にも届けません。`default_reply_to` にも届けず、失敗の知らせも送りません。投稿ごとに `{"id":"〈発言ID〉","status":"record_only"}` の行を残し、`get_receipts` の delivery も `record_only` になります。返事は `dot-send answer R` で読みます。質問も届かないので、送った側がログを確かめてください。再起動後も指定が続きます。
+  - `none` と `reply_to` を同時に指定した依頼は、届け先の指定が矛盾するため、保存も通知もせずに拒否します。この依頼への補足・回答に付けた reply_to は受け付けますが、配送には使いません。
+  - 未完了の一覧、5分以上応答がないときの bot:CTO への知らせ、Dotへの再通知は、ほかの依頼と同じに働きます。
 - 補足（message）は R、回答（answer）は質問の message_id を本文の1行目に単独で書きます。中継はログで元依頼や質問を照合し、特定できない場合や続く本文がない場合は送信を拒否します。補足・回答の reply_to は転送候補として記録し、最初の配送先は変えません。
 - Dot が取得する v3 の見出しには発言 ID（M）と元依頼 R、回答の場合だけ質問 ID（Q）が入ります。最初は M と R が同じです。カスタム指示「orca-relayからの依頼」への参照に続き、BEGIN と END で本文だけを囲み、末尾に「返信の1行目：〈R〉」を付けます。補足・回答の照合用の先頭行はログに残します。
 - Dot からの返信は v2 のまま、`orchestration send --from orca-relay` でチャットと bot には handoff、端末には question として届けます。元依頼が不明か reply_to が未指定なら、専用ディレクトリの attach.json の `default_reply_to` を使います。形式は reply_to と同じです。例えば `{"default_reply_to":"bot:Demo"}` の Demo を対象の名前または ID に置き換えると、その時点の Home チャットに届きます。設定変更後は再起動します。
@@ -46,7 +49,7 @@
 
 CLI は1回60秒まで待ちます。タイムアウト時に Orca が元の要求 UUID を返した場合だけ、同じ入力と `--retry-request` で一度だけ結果を照会します。UUID がない場合や再試行でも確認できない場合は unknown（失敗通知なら notice_unknown）を記録します。届いている可能性があるため本文は再送せず、既定の宛先に配送未確認を知らせます。
 
-CLI の受理を delivered、失敗を failed、失敗通知の成否を notice_delivered または notice_failed と記録します。配送失敗時の error には、コマンド引数や出力の原文を含めず、判別できた原因や終了コードを記録します。届け先がない場合は undelivered を記録して処理を続けます。表示完了の確認や自動再送は行いません。
+CLI の受理を delivered、失敗を failed、失敗通知の成否を notice_delivered または notice_failed と記録します。配送失敗時の error には、コマンド引数や出力の原文を含めず、判別できた原因や終了コードを記録します。届け先がない場合は undelivered、`"delivery":"none"` の依頼への投稿は record_only を記録して処理を続けます。表示完了の確認や自動再送は行いません。
 
 起動時に mini.jsonl の最終行だけが解析できない場合は、断片を同じディレクトリの `mini.jsonl.truncated-<タイムスタンプ>`（Unix 時刻のミリ秒）に退避してから、ログを直前の完全な行の末尾まで切り詰めます。標準エラーには破損行の先頭のバイト位置（0 起算）を一度出します。退避ファイルも非公開で保管してください。退避に失敗した場合や途中の行が壊れている場合は、ログを変更せずに起動を停止します。正常な最終行に改行がない場合は次の追記時に改行を補います。
 
