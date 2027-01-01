@@ -9,7 +9,7 @@ import { type Entry, mini } from "../src/mini/relay.ts";
 const due = 180000;
 const silent = 600000;
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, extra: object = {}) {
   const dir = mkdtempSync("../.workbench/tests/resend-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log: Entry[] = [];
@@ -45,7 +45,7 @@ async function setup(t: TestContext) {
     return relay;
   }
   const relay = start();
-  const request = { kind: "request", client_msg_id: "a", text: "private body" };
+  const request = { kind: "request", client_msg_id: "a", text: "private body", ...extra };
   const id = (await relay.send(request)).message_id;
   const accepted = log.find((e) => "webhookAt" in e);
   assert(accepted && "webhookAt" in accepted);
@@ -267,4 +267,17 @@ test("only one start post passes after a no-post re-send", async (t) => {
   assert.partialDeepStrictEqual(await begin("two"), {
     structuredContent: { status: "rejected", reason: "already_started" },
   });
+});
+
+test("a record-only request is re-sent like any other", async (t) => {
+  const { relay, start, sent, mails, id, at } = await setup(t, { delivery: "none" });
+  await relay.checkResend(at + due);
+  await read(relay, id);
+  await start().checkResend(at + due + silent);
+  assert.deepEqual(
+    sent.map((x) => x.message),
+    [id, id, id],
+  );
+  await post(relay, "result", id);
+  assert.deepEqual(mails, []);
 });

@@ -38,7 +38,7 @@ export type Entry =
       original?: string;
       reference?: string;
       reply_to?: string;
-      delivery?: "notice";
+      delivery?: "notice" | "none";
     }
   | {
       id: string;
@@ -48,6 +48,7 @@ export type Entry =
         | "delivered"
         | "failed"
         | "undelivered"
+        | "record_only"
         | "notice_failed"
         | "notice_delivered";
       first_failure?: string;
@@ -104,7 +105,7 @@ export const receiver = z.union([
 const outgoing = post.pick({ client_msg_id: true, text: true, reply_ref: true }).extend({
   text: post.shape.text.refine((value) => Buffer.byteLength(value) <= 8192),
   reply_to: receiver.optional(),
-  delivery: z.literal("notice").optional(),
+  delivery: z.enum(["notice", "none"]).optional(),
   kind: z.enum(["request", "answer", "message"]),
 });
 const content = (lines: string[]) => ({ content: lines.map((text) => ({ type: "text", text })) });
@@ -140,6 +141,8 @@ export function mini(
     receivers = new Map<string, string>(),
     seen = new Map<string, string>();
   const noticeRequests = new Set<string>();
+  // Requests whose replies are only saved: no receiver, no default, no failure notice.
+  const recordOnly = new Set<string>();
   const receipts = new Map<
     string,
     {
@@ -232,6 +235,8 @@ export function mini(
         roots.set(entry.id, entry.original);
         if (entry.local && entry.original === entry.id && entry.delivery === "notice")
           noticeRequests.add(entry.id);
+        if (entry.local && entry.original === entry.id && entry.delivery === "none")
+          recordOnly.add(entry.id);
         if (entry.local && entry.original === entry.id && entry.reply_to)
           receivers.set(entry.id, entry.reply_to);
         if (entry.local && entry.original !== entry.id && entry.reply_to)
@@ -402,6 +407,7 @@ export function mini(
   async function send(raw: unknown, local = true, background = false) {
     const p = local ? outgoing.parse(raw) : dailySchemas.post_message.parse(raw);
     if ("delivery" in p && p.kind !== "request") throw Error();
+    if ("delivery" in p && p.delivery === "none" && p.reply_to) throw Error();
     if ("context_ref" in p && p.context_ref !== context)
       throw new Rejection("context_ref が一致しません。");
     const key = JSON.stringify([local, "request_ref" in p ? p.request_ref : p.client_msg_id]);
@@ -457,7 +463,8 @@ export function mini(
     });
     if (!local) {
       const to = (original && receivers.get(original)) || fallback;
-      if (!to) log({ id, status: "undelivered" });
+      if (original && recordOnly.has(original)) log({ id, status: "record_only" });
+      else if (!to) log({ id, status: "undelivered" });
       else {
         let text = lines.join("\n");
         if (
@@ -637,7 +644,7 @@ export function mini(
           return report({
             original,
             messages,
-            note: "配送済みはOrcaが受理したことを示します。画面表示や担当が読んだかは分かりません。未配送は配送記録がない場合も含みます。",
+            note: "配送済みはOrcaが受理したことを示します。画面表示や担当が読んだかは分かりません。未配送は配送記録がない場合も含みます。record_onlyは記録だけに残す依頼への投稿で、配送しないのが正常です。",
           });
         }
         if (t.name === "post_message") {
