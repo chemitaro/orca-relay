@@ -7,6 +7,7 @@ import { readLog } from "../src/mini/reads.ts";
 import { type Entry, mini } from "../src/mini/relay.ts";
 
 const due = 180000;
+const silent = 600000;
 
 async function setup(t: TestContext) {
   const dir = mkdtempSync("../.workbench/tests/resend-");
@@ -153,4 +154,117 @@ test("a re-send neither delays nor clears the stall notice", async (t) => {
   await relay.checkResend(at + due * 2);
   await relay.checkStall(at + 3000000);
   assert.equal(mails.length, 1);
+});
+
+const read = (relay: ReturnType<typeof mini>, id: string) =>
+  call(relay, "get_message", { message_id: id });
+const post = (relay: ReturnType<typeof mini>, kind: string, id: string) =>
+  call(relay, "post_message", { request_ref: kind, kind, text: `${id}\n本文` });
+
+test("a read request without a post is notified again once, 10 minutes after acceptance", async (t) => {
+  const { relay, start, sent, log, id, at, resends } = await setup(t);
+  await read(relay, id);
+  await relay.checkResend(at + silent - 1);
+  assert.equal(sent.length, 1);
+  await Promise.all([relay.checkResend(at + silent), relay.checkResend(at + silent)]);
+  await relay.checkResend(at + silent * 3);
+  assert.deepEqual(
+    sent.map((x) => x.message),
+    [id, id],
+  );
+  assert.notEqual(sent[0].event, sent[1].event);
+  const row = { original: id, resendAt: at + silent, reason: "no_post" };
+  assert.deepEqual(resends(), [row, { ...row, subscriptionId: "subscription", httpStatus: 200 }]);
+  await start().checkResend(at + silent * 3);
+  log.splice(log.indexOf(resends()[1]), 1);
+  await start().checkResend(at + silent * 3);
+  assert.equal(sent.length, 2);
+});
+
+test("any post or a cancellation stops the no-post re-send, also after a restart", async (t) => {
+  for (const kind of ["progress", "question", "result", "cancel"]) {
+    const { relay, start, sent, log, id, at } = await setup(t);
+    await read(relay, id);
+    if (kind === "cancel") {
+      log.push({ cancel: id });
+      relay.record({ cancel: id });
+    } else await post(relay, kind, id);
+    await relay.checkResend(at + silent);
+    await start().checkResend(at + silent);
+    assert.equal(sent.length, 1, kind);
+  }
+});
+
+test("a request re-sent while unread gets one no-post re-send after it is read", async (t) => {
+  const { relay, start, sent, id, at, resends } = await setup(t);
+  await relay.checkResend(at + due);
+  await relay.checkResend(at + due + silent);
+  assert.equal(sent.length, 2);
+  await read(relay, id);
+  await relay.checkResend(at + due + silent - 1);
+  await start().checkResend(at + due + silent - 1);
+  assert.equal(sent.length, 2);
+  await start().checkResend(at + due + silent);
+  await start().checkResend(at + due + silent * 2);
+  assert.equal(sent.length, 3);
+  assert.equal(resends().length, 4);
+});
+
+test("an accepted supplement restarts the 10 minutes", async (t) => {
+  const { relay, sent, log, id, at } = await setup(t);
+  await read(relay, id);
+  const later = { id: "s", original: id, webhookAt: at + 300000, answered: false };
+  log.push(later);
+  relay.record(later);
+  await relay.checkResend(at + silent);
+  assert.equal(sent.length, 1);
+  await relay.checkResend(at + 300000 + silent);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].message, id);
+});
+
+test("requests accepted before this feature or over a day ago get no no-post re-send", async (t) => {
+  const { relay, start, sent, log, id, at } = await setup(t);
+  await read(relay, id);
+  await start().checkResend(at + 86400001);
+  const accepted = log.find((e) => "webhookAt" in e);
+  assert(accepted && "webhookAt" in accepted);
+  delete accepted.nudge;
+  await start().checkResend(at + silent);
+  assert.equal(sent.length, 1);
+});
+
+test("a no-post re-send waits for a subscription, and its failure is not looped", async (t) => {
+  const { relay, start, sent, net, id, at, resends } = await setup(t);
+  await read(relay, id);
+  const next = start();
+  await next.call("events/unsubscribe", {
+    name: "orca.message.created",
+    arguments: { context_ref: "demo" },
+    delivery: { mode: "webhook", url: "https://dot.invalid/" },
+  });
+  await next.checkResend(at + silent);
+  assert.deepEqual(resends(), []);
+  net.status = 503;
+  await relay.checkResend(at + silent);
+  await relay.checkResend(at + silent * 2);
+  assert.equal(sent.length, 2);
+  assert.partialDeepStrictEqual(resends()[1], { reason: "no_post", httpStatus: 503 });
+});
+
+test("only one start post passes after a no-post re-send", async (t) => {
+  const { relay, id, at } = await setup(t);
+  await read(relay, id);
+  await relay.checkResend(at + silent);
+  const begin = (ref: string) =>
+    call(relay, "post_message", {
+      request_ref: ref,
+      kind: "progress",
+      start: true,
+      text: `${id}\n着手します`,
+    });
+  assert.partialDeepStrictEqual(await begin("one"), { structuredContent: { status: "saved" } });
+  assert.partialDeepStrictEqual(await begin("two"), {
+    structuredContent: { status: "rejected", reason: "already_started" },
+  });
 });
