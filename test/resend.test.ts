@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { readLog } from "../src/mini/reads.ts";
 import { type Entry, mini } from "../src/mini/relay.ts";
 
-const due = 600000;
+const due = 180000;
 
 async function setup(t: TestContext) {
   const dir = mkdtempSync("../.workbench/tests/resend-");
@@ -55,13 +55,15 @@ async function setup(t: TestContext) {
 const call = (relay: ReturnType<typeof mini>, name: string, args: object) =>
   relay.call("tools/call", { name, arguments: args });
 
-test("an unread request is notified again once, 10 minutes after acceptance", async (t) => {
+test("an unread request is notified again once, 3 minutes after acceptance", async (t) => {
   const { relay, sent, id, at, resends } = await setup(t);
   await call(relay, "list_pending", { context_ref: "demo" });
   await relay.checkResend(at + due - 1);
   assert.equal(sent.length, 1);
   await Promise.all([relay.checkResend(at + due), relay.checkResend(at + due)]);
-  await relay.checkResend(at + due * 2);
+  assert.equal(sent.length, 2);
+  await relay.checkResend(at + 600000);
+  await relay.checkResend(at + 1200000);
   assert.deepEqual(
     sent.map((x) => x.message),
     [id, id],
@@ -143,10 +145,12 @@ test("supplements, day-old requests and a missing subscription send nothing", as
 test("a re-send neither delays nor clears the stall notice", async (t) => {
   const { relay, mails, id, at } = await setup(t);
   await relay.checkResend(at + due);
-  await relay.checkStall(at + due);
+  await relay.checkStall(at + 299999);
+  assert.equal(mails.length, 0);
+  await relay.checkStall(at + 300000);
   assert.equal(mails.length, 1);
   assert.match(mails[0], new RegExp(`Dotから投稿がありません.*通知は2件.*${id}`, "s"));
   await relay.checkResend(at + due * 2);
-  await relay.checkStall(at + due * 5);
+  await relay.checkStall(at + 3000000);
   assert.equal(mails.length, 1);
 });

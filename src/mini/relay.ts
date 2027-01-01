@@ -340,7 +340,7 @@ export function mini(
   // The same request under a new event ID: Dot's start post is accepted only once per request.
   async function checkResend(now = Date.now()) {
     for (const [original, at] of unread) {
-      if (now - at < 600000) continue;
+      if (now - at < 180000) continue;
       if (now - at > 86400000 || opened.has(original) || discovery.refusal(original, original)) {
         unread.delete(original);
         continue;
