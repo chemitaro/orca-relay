@@ -1,13 +1,13 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
 import { join, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { delivery } from "./delivery.ts";
+import { relayServer } from "./http.ts";
 import { restore } from "./log.ts";
 import { readLog } from "./reads.ts";
-import { authorized, mini, receiver } from "./relay.ts";
+import { mini, receiver } from "./relay.ts";
 import { network } from "./webhook.ts";
 
 process.umask(0o077);
@@ -57,45 +57,7 @@ if (op === "send") {
     void relay.checkResend().catch(() => console.error("Dot re-send check failed"));
   }, 10000).unref();
   for (const local of [true, false]) {
-    const server = createServer(async (req, res) => {
-      let id = null;
-      try {
-        if (req.method !== "POST" || !authorized(local, req.headers, local ? bot : forwarder)) {
-          res.writeHead(401).end();
-          return;
-        }
-        let body = "";
-        req.setEncoding("utf8");
-        for await (const chunk of req) {
-          body += chunk;
-          if (body.length > 131072) throw Error();
-        }
-        const data = JSON.parse(body);
-        if (local) {
-          if (req.url !== "/send") throw Error();
-          res.end(JSON.stringify(await relay.send(data)));
-          return;
-        }
-        if (req.url !== "/mcp" || data.jsonrpc !== "2.0") throw Error();
-        if (data.method === "notifications/initialized") {
-          res.writeHead(202).end();
-          return;
-        }
-        id = data.id;
-        if (typeof id !== "number" && typeof id !== "string") throw Error();
-        if (data.params) delete data.params._meta;
-        const result = await relay.call(data.method, data.params);
-        res
-          .writeHead(200, { "Content-Type": "application/json" })
-          .end(JSON.stringify({ jsonrpc: "2.0", id, result }));
-      } catch {
-        res
-          .writeHead(local ? 400 : 200, { "Content-Type": "application/json" })
-          .end(
-            JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: "rejected" } }),
-          );
-      }
-    });
+    const server = relayServer(local, local ? bot : forwarder, relay, file("mini-http.jsonl"));
     server.listen(local ? config.botPort : config.dotPort, host);
     await once(server, "listening");
   }

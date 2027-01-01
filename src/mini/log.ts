@@ -1,5 +1,19 @@
-import { readFileSync, truncateSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import type { Entry } from "./relay.ts";
+
+export function appendBounded(file: string, entry: object) {
+  const line = `${JSON.stringify(entry)}\n`;
+  const size = statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  if (size + Buffer.byteLength(line) > 1_000_000) renameSync(file, `${file}.1`);
+  appendFileSync(file, line, { mode: 0o600 });
+}
 
 // Return the separator needed before the next append.
 export function restore(
