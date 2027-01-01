@@ -16,6 +16,8 @@ export const versions = [version, "2025-06-18", "2025-03-26"];
 import { dailyDefinitions, dailySchemas, dotLimit, post, tools } from "./schema.ts";
 import { events, type Network, name, publicAddress, remove, sign, subscribe } from "./webhook.ts";
 
+// Waits before the one re-send of an unread request and of a read request without a post.
+const resendAfter = { unread: 180000, noPost: 600000 };
 const token = () => randomBytes(24).toString("base64url");
 export function authorized(local: boolean, h: IncomingHttpHeaders, key: string) {
   const value = local ? h.authorization?.match(/^Bearer ([^ ]+)$/i)?.[1] : h["x-relay-forwarder"];
@@ -83,10 +85,12 @@ export type Entry =
       httpStatus?: number;
       subscriptionId?: string;
       answered: boolean;
+      nudge?: true;
     }
   | {
       original: string;
       resendAt: number;
+      reason?: "no_post";
       subscriptionId?: string;
       httpStatus?: number;
       errorClass?: string;
@@ -153,6 +157,8 @@ export function mini(
   const reported = new Set<string>();
   // Accepted requests that may still need their one re-send.
   const unread = new Map<string, number>();
+  // Requests that may still need their one re-send for a missing post, by acceptance and last notice.
+  const silent = new Map<string, { at: number; last: number }>();
   const opened = new Set<string>(reads?.opened);
   const startup = Date.now();
   let notifications: number[] = [];
@@ -175,8 +181,20 @@ export function mini(
       pending.set(entry.original, entry.webhookAt);
     if ("webhookAt" in entry && entry.id === entry.original)
       unread.set(entry.original, entry.webhookAt);
+    // Rows from before this feature lack the mark, so an upgrade never nudges old requests.
+    if ("webhookAt" in entry && entry.nudge)
+      silent.set(entry.original, { at: entry.webhookAt, last: entry.webhookAt });
+    if ("webhookAt" in entry || "resendAt" in entry) {
+      const row = silent.get(entry.original);
+      const at = "webhookAt" in entry ? entry.webhookAt : entry.resendAt;
+      if (row) row.last = Math.max(row.last, at);
+    }
     // The attempt row, written first, settles the request; the outcome row changes nothing.
-    if ("resendAt" in entry && unread.delete(entry.original) && entry.resendAt >= startup - 3600000)
+    if (
+      "resendAt" in entry &&
+      (entry.reason === "no_post" ? silent : unread).delete(entry.original) &&
+      entry.resendAt >= startup - 3600000
+    )
       notifications.push(entry.resendAt);
     if ("stallAt" in entry) {
       lastNotice = entry.stallAt;
@@ -340,21 +358,32 @@ export function mini(
   // The same request under a new event ID: Dot's start post is accepted only once per request.
   async function checkResend(now = Date.now()) {
     for (const [original, at] of unread) {
-      if (now - at < 180000) continue;
+      if (now - at < resendAfter.unread) continue;
       if (now - at > 86400000 || opened.has(original) || discovery.refusal(original, original)) {
         unread.delete(original);
         continue;
       }
       if (!active) return;
-      const row = { original, resendAt: now };
-      const subscriptionId = active.id;
-      log(row);
-      try {
-        const { status } = await notify(active, undefined, original);
-        log({ ...row, subscriptionId, httpStatus: status });
-      } catch (error) {
-        log({ ...row, subscriptionId, errorClass: errorClass(error) });
+      await resend(active, { original, resendAt: now });
+    }
+    for (const [original, { at, last }] of silent) {
+      if (now - at > 86400000 || discovery.refusal(original, original)) {
+        silent.delete(original);
+        continue;
       }
+      if (now - last < resendAfter.noPost || !opened.has(original)) continue;
+      if (!active) return;
+      await resend(active, { original, resendAt: now, reason: "no_post" });
+    }
+  }
+  async function resend(s: Subscription, row: Extract<Entry, { resendAt: number }>) {
+    const subscriptionId = s.id;
+    log(row);
+    try {
+      const { status } = await notify(s, undefined, row.original);
+      log({ ...row, subscriptionId, httpStatus: status });
+    } catch (error) {
+      log({ ...row, subscriptionId, errorClass: errorClass(error) });
     }
   }
   const queues = new Map<string, Promise<boolean>>();
@@ -478,6 +507,7 @@ export function mini(
       httpStatus,
       webhookAt: Date.now(),
       answered: lastDot.get(original) !== before,
+      ...(id === original && { nudge: true as const }),
     });
     return { message_id: id };
   }
